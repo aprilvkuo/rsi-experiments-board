@@ -164,4 +164,54 @@ describe('HTML panel CSP compliance, XSS safety, parity, and 420px structure', (
     )
     assert.match(pagedHtml, /显示更多（剩余 8 条）/)
   })
+
+  test('renders running/failed status badges, null-account local chip, and large integer scores cleanly', () => {
+    const nowMs = Date.parse('2026-12-09T12:01:00Z')
+    const edgeSnap: RsiBoardSnapshot = {
+      ...SYNTHETIC_SNAPSHOT,
+      experiments: [
+        {
+          ...SYNTHETIC_SNAPSHOT.experiments[5],
+          id: 'run:rsi-live-running',
+          account: null,
+          account_role: 'unknown',
+          account_label: '其他',
+          status: 'running',
+          cv_score: 124913,
+          details: {
+            ...SYNTHETIC_SNAPSHOT.experiments[5].details,
+            failure_reason: null
+          }
+        },
+        {
+          ...SYNTHETIC_SNAPSHOT.experiments[5],
+          id: 'run:rsi-failed-local',
+          account: null,
+          account_role: 'unknown',
+          account_label: '其他',
+          status: 'failed'
+        },
+        {
+          ...SYNTHETIC_SNAPSHOT.experiments[2],
+          id: 'sub:local-manifest',
+          source_type: 'manifest_submission',
+          status: 'local',
+          public_score: null,
+          private_score: null,
+          delta_open_sota: null,
+          sota_verdict: 'local_only'
+        }
+      ]
+    }
+
+    const html = panelApp.renderBoardHtml(edgeSnap, { ...DEFAULT_UI_FILTERS }, nowMs)
+    assert.match(html, /rsi-source-pill is-running/)
+    assert.match(html, /RSI 运行中/)
+    assert.match(html, /rsi-source-pill is-failed/)
+    assert.match(html, /RSI 失败/)
+    assert.match(html, />124913</)
+    // Null account with unknown/其他 falls back to 本地 chip
+    assert.equal(html.includes('title="其他"'), false)
+    assert.match(html, /title="本地"/)
+  })
 })

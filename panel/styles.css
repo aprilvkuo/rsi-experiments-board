@@ -693,6 +693,18 @@ html, body {
   color: var(--rsi-sub-fg);
 }
 
+.rsi-source-pill.is-running {
+  border-color: var(--rsi-beat-bd);
+  background: var(--rsi-beat-bg);
+  color: var(--rsi-beat-fg);
+}
+
+.rsi-source-pill.is-failed {
+  border-color: var(--rsi-behind-bd);
+  background: var(--rsi-behind-bg);
+  color: var(--rsi-behind-fg);
+}
+
 .rsi-pulse-dot {
   width: 5px;
   height: 5px;

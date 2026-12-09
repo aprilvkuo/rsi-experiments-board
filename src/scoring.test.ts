@@ -30,6 +30,8 @@ describe('RSI scoring, filtering, verdict mapping & status bar summary', () => {
   test('formats compact scores and signed deltas cleanly without -0.000', () => {
     assert.equal(formatCompactScore(0.53), '0.530')
     assert.equal(formatCompactScore(0.72226), '0.7223')
+    assert.equal(formatCompactScore(124913), '124913')
+    assert.equal(formatCompactScore(124913.4), '124913.4')
     assert.equal(formatCompactScore(null), '—')
     assert.equal(formatSignedDelta(0.011), '+0.011')
     assert.equal(formatSignedDelta(-0.004), '-0.004')
@@ -69,9 +71,9 @@ describe('RSI scoring, filtering, verdict mapping & status bar summary', () => {
       ['sub:9000101', 'run:rsi-local-006']
     )
 
-    // Status: submitted (excludes pending and local_only)
+    // Status: submitted (includes pending cloud submissions, matching API summary.submitted)
     const submitted = filterExperiments(all, { ...DEFAULT_UI_FILTERS, status: 'submitted' })
-    assert.equal(submitted.length, 4)
+    assert.equal(submitted.length, 5)
 
     // Keyword multi-token search across tags, families, title, and run_id
     const searched = filterExperiments(all, { ...DEFAULT_UI_FILTERS, search: 'gnn rank-cal' })
@@ -89,7 +91,7 @@ describe('RSI scoring, filtering, verdict mapping & status bar summary', () => {
     )
     assert.deepEqual(unfiltered, {
       total: 7,
-      submitted: 4,
+      submitted: 5,
       pending: 1,
       beatsOpensota: 2,
       pureRsiRuns: 2
@@ -100,7 +102,7 @@ describe('RSI scoring, filtering, verdict mapping & status bar summary', () => {
     const bobKpi = computeKpiCounts(bobRows, SYNTHETIC_SNAPSHOT.summary, filters)
     assert.deepEqual(bobKpi, {
       total: 2,
-      submitted: 1,
+      submitted: 2,
       pending: 1,
       beatsOpensota: 1,
       pureRsiRuns: 0
@@ -115,7 +117,7 @@ describe('RSI scoring, filtering, verdict mapping & status bar summary', () => {
     const healthy = buildStatusBarSummary(SYNTHETIC_SNAPSHOT, 'summary', DEFAULT_UI_FILTERS)
     assert.equal(healthy.visible, true)
     assert.equal(healthy.tone, 'accent')
-    assert.equal(healthy.text, 'RSI 7 · 4提 · 2超SOTA · 1计分')
+    assert.equal(healthy.text, 'RSI 7 · 5提 · 2超SOTA · 1计分')
 
     // Filtered summary mode
     const filtered = buildStatusBarSummary(SYNTHETIC_SNAPSHOT, 'summary', {

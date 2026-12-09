@@ -411,7 +411,7 @@ export function normalizeExperimentDetails(raw: unknown): RsiExperimentDetails {
 
   return {
     description: asNullableString(obj.description),
-    notes_excerpt: asNullableString(obj.notes_excerpt),
+    notes_excerpt: asNullableString(obj.notes_excerpt) || asNullableString(obj.notes),
     hypothesis: asNullableString(obj.hypothesis),
     failure_reason: asNullableString(obj.failure_reason),
     ensemble_weights: asNumberRecord(obj.ensemble_weights),
@@ -443,9 +443,11 @@ export function normalizeExperiment(raw: unknown, index: number): RsiExperiment 
     publicScore !== null ||
     privateScore !== null
 
-  const accountRole = asNullableString(obj.account_role) || 'test'
+  const account = asNullableString(obj.account)
+  const accountRole = asNullableString(obj.account_role) || (account ? 'test' : 'unknown')
   const accountLabel =
-    asNullableString(obj.account_label) || (accountRole === 'main' ? '主号' : '测试号')
+    asNullableString(obj.account_label) ||
+    (accountRole === 'main' ? '主号' : account ? '测试号' : '本地')
 
   return {
     id,
@@ -454,7 +456,7 @@ export function normalizeExperiment(raw: unknown, index: number): RsiExperiment 
     competition_title: competitionTitle,
     metric: asNullableString(obj.metric),
     direction: asDirection(obj.direction),
-    account: asNullableString(obj.account),
+    account,
     account_role: accountRole,
     account_label: accountLabel,
     source_type: sourceType,

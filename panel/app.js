@@ -91,7 +91,7 @@
     }
     const abs = Math.abs(value)
     if (abs === 0) return '0.000'
-    if (abs >= 1000) return value.toFixed(1)
+    if (abs >= 1000) return Number.isInteger(value) ? String(value) : value.toFixed(1).replace(/\.0$/, '')
     if (abs >= 100) return value.toFixed(2)
     if (abs >= 10) return trimFractionalZeros(value.toFixed(3), 2)
     if (abs >= 0.001) return trimFractionalZeros(value.toFixed(4), 3)
@@ -136,7 +136,7 @@
   }
 
   function isSubmittedExperiment(exp) {
-    if (isPendingExperiment(exp)) return false
+    if (isPendingExperiment(exp)) return true
     if (exp.public_score !== null && exp.public_score !== undefined) return true
     if (exp.private_score !== null && exp.private_score !== undefined) return true
     if (exp.source_type === 'manifest_submission' || Boolean(exp.submission_ref)) return true
@@ -210,7 +210,8 @@
       const exp = filtered[i]
       if (isPendingExperiment(exp)) {
         pending += 1
-      } else if (isSubmittedExperiment(exp)) {
+      }
+      if (isSubmittedExperiment(exp)) {
         submitted += 1
       }
       if (exp.sota_verdict === 'beat') beatsOpensota += 1
@@ -276,13 +277,24 @@
   }
 
   function getSourceBadge(exp) {
+    const statusLower = String(exp.status || '').toLowerCase()
+    const isPure = isPureRsiExperiment(exp)
     if (isPendingExperiment(exp)) {
       return { text: '计分中', cls: 'is-pending', pulse: true }
     }
-    if (isPureRsiExperiment(exp)) {
+    if (statusLower === 'running') {
+      return { text: isPure ? 'RSI 运行中' : '运行中', cls: 'is-running', pulse: true }
+    }
+    if (statusLower === 'failed') {
+      return { text: isPure ? 'RSI 失败' : '失败', cls: 'is-failed', pulse: false }
+    }
+    if (isPure) {
       return { text: '纯 RSI', cls: 'is-pure', pulse: false }
     }
-    if (isSubmittedExperiment(exp)) {
+    if (
+      isSubmittedExperiment(exp) &&
+      !(statusLower === 'local' && exp.public_score === null && exp.private_score === null)
+    ) {
       return { text: '已提', cls: 'is-submitted', pulse: false }
     }
     return { text: '本地', cls: '', pulse: false }
@@ -441,8 +453,12 @@
     const verdict = getVerdictMeta(exp.sota_verdict)
     const sourceBadge = getSourceBadge(exp)
     const isMainAcct = exp.account_role === 'main'
-    const roleShort = isMainAcct ? '主' : '测'
-    const acctDisplay = exp.account ? `${exp.account} · ${roleShort}` : exp.account_label || '本地'
+    const roleShort = isMainAcct ? '主' : exp.account_role === 'test' ? '测' : '外'
+    const acctDisplay = exp.account
+      ? `${exp.account} · ${roleShort}`
+      : exp.account_label && exp.account_label !== '其他' && exp.account_role !== 'unknown'
+        ? exp.account_label
+        : '本地'
 
     const modelList = Array.isArray(exp.model_families) ? exp.model_families : []
     const tagList = Array.isArray(exp.optimization_tags) ? exp.optimization_tags : []

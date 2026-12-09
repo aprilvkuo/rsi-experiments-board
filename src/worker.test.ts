@@ -179,6 +179,33 @@ describe('SSH safety, loopback SSRF guard, proxy bypass, and payload budget', ()
       assert.equal(tabBeat?.details.synced_to_main, true)
     }
 
+    // Null account falls back to unknown/本地 and details.notes falls back into notes_excerpt
+    const nullAcctPayload = {
+      ...SYNTHETIC_API_PAYLOAD,
+      experiments: [
+        {
+          ...SYNTHETIC_API_PAYLOAD.experiments[6],
+          id: 'run:null-acct-notes',
+          account: null,
+          account_role: null,
+          account_label: null,
+          details: {
+            ...SYNTHETIC_API_PAYLOAD.experiments[6].details,
+            notes_excerpt: null,
+            notes: 'Synthetic fallback note text'
+          }
+        }
+      ]
+    }
+    const parsedNull = normalizeRsiPayload(nullAcctPayload)
+    assert.equal(parsedNull.ok, true)
+    if (parsedNull.ok) {
+      assert.equal(parsedNull.experiments[0].account, null)
+      assert.equal(parsedNull.experiments[0].account_role, 'unknown')
+      assert.equal(parsedNull.experiments[0].account_label, '本地')
+      assert.equal(parsedNull.experiments[0].details.notes_excerpt, 'Synthetic fallback note text')
+    }
+
     const bad = normalizeRsiPayload({ schema_version: 2, experiments: [] })
     assert.equal(bad.ok, false)
 
@@ -324,7 +351,7 @@ describe('Worker lifecycle, RPC roundtrips, SWR fallback & filter persistence', 
       assert.ok(worker.posts.some((p) => p.event === 'rsi.updated'))
       const sbCalls1 = host.callsOf('statusBar.update') as Array<Record<string, unknown>>
       assert.ok(sbCalls1.length >= 1)
-      assert.equal(sbCalls1[sbCalls1.length - 1].text, 'RSI 7 · 4提 · 2超SOTA · 1计分')
+      assert.equal(sbCalls1[sbCalls1.length - 1].text, 'RSI 7 · 5提 · 2超SOTA · 1计分')
 
       // 3. rsi.setFilters RPC persists atomically and updates status bar immediately
       const filterRes = await worker.request('rsi.setFilters', {

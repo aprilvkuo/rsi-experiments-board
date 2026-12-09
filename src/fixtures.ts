@@ -28,7 +28,7 @@ export const SYNTHETIC_API_PAYLOAD = {
       all_own_best_score: 0.542,
       all_own_best_account: 'alice-main',
       count: 4,
-      submitted_count: 2,
+      submitted_count: 3,
       pending_count: 1
     },
     {
@@ -47,7 +47,7 @@ export const SYNTHETIC_API_PAYLOAD = {
   ],
   summary: {
     total: 7,
-    submitted: 4,
+    submitted: 5,
     pending: 1,
     local_only: 2,
     beats_opensota: 2,

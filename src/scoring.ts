@@ -146,7 +146,7 @@ export function isPureRsiExperiment(exp: RsiExperiment): boolean {
 }
 
 export function isSubmittedExperiment(exp: RsiExperiment): boolean {
-  if (isPendingExperiment(exp)) return false
+  if (isPendingExperiment(exp)) return true
   if (exp.public_score !== null || exp.private_score !== null) return true
   if (exp.source_type === 'manifest_submission' || Boolean(exp.submission_ref)) return true
   return exp.sota_verdict === 'beat' || exp.sota_verdict === 'tied' || exp.sota_verdict === 'behind'
@@ -235,7 +235,8 @@ export function computeKpiCounts(
   for (const exp of experiments) {
     if (isPendingExperiment(exp)) {
       pending += 1
-    } else if (isSubmittedExperiment(exp)) {
+    }
+    if (isSubmittedExperiment(exp)) {
       submitted += 1
     }
     if (exp.sota_verdict === 'beat') {
@@ -259,7 +260,7 @@ export function formatCompactScore(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return '—'
   const abs = Math.abs(value)
   if (abs === 0) return '0.000'
-  if (abs >= 1000) return value.toFixed(1)
+  if (abs >= 1000) return Number.isInteger(value) ? String(value) : value.toFixed(1).replace(/\.0$/, '')
   if (abs >= 100) return value.toFixed(2)
   if (abs >= 10) return trimFractionalZeros(value.toFixed(3), 2)
   if (abs >= 0.001) return trimFractionalZeros(value.toFixed(4), 3)
