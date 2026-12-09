@@ -3,8 +3,13 @@ import { createRequire } from 'node:module'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assert, describe, test } from 'orca/testing'
-import { SYNTHETIC_LIVE_SNAPSHOT, SYNTHETIC_SNAPSHOT } from './fixtures'
-import { DEFAULT_UI_FILTERS, filterExperiments, getVerdictMeta } from './scoring'
+import { SYNTHETIC_LIVE_SNAPSHOT, SYNTHETIC_SNAPSHOT, SYNTHETIC_ZH_SNAPSHOT } from './fixtures'
+import {
+  buildCompetitionGroups,
+  DEFAULT_UI_FILTERS,
+  filterExperiments,
+  getVerdictMeta
+} from './scoring'
 import type { RsiBoardSnapshot, SotaVerdict } from './types'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -14,9 +19,14 @@ const require = createRequire(import.meta.url)
 const panelApp = require(resolve(ROOT, 'panel/app.js')) as {
   PREFS_STORAGE_KEY: string
   PAGE_STEP: number
+  COMP_PAGE_STEP: number
   escapeHtml: (v: unknown) => string
   safeHttpUrl: (v: unknown) => string | null
+  loadPrefs: (storage?: { getItem: (k: string) => string | null }) => Record<string, unknown>
+  savePrefs: (prefs: Record<string, unknown>, storage?: { setItem: (k: string, v: string) => void }) => void
+  buildFilterSyncPayload: (uiState: Record<string, unknown>) => Record<string, unknown>
   filterExperiments: typeof filterExperiments
+  buildCompetitionGroups: typeof buildCompetitionGroups
   getVerdictMeta: typeof getVerdictMeta
   renderBoardHtml: (
     snap: RsiBoardSnapshot,
@@ -71,10 +81,32 @@ describe('HTML panel CSP compliance, XSS safety, parity, and 420px structure', (
         liveDockerContainers: SYNTHETIC_LIVE_SNAPSHOT.liveDockerContainers
       }
       assert.deepEqual(
-        panelApp.filterExperiments(SYNTHETIC_LIVE_SNAPSHOT.experiments, f, liveCtx).map((e) => e.id),
-        filterExperiments(SYNTHETIC_LIVE_SNAPSHOT.experiments, f, liveCtx).map((e) => e.id)
+        panelApp
+          .filterExperiments(
+            SYNTHETIC_ZH_SNAPSHOT.experiments,
+            f,
+            liveCtx,
+            SYNTHETIC_ZH_SNAPSHOT.competitions
+          )
+          .map((e) => e.id),
+        filterExperiments(
+          SYNTHETIC_ZH_SNAPSHOT.experiments,
+          f,
+          liveCtx,
+          SYNTHETIC_ZH_SNAPSHOT.competitions
+        ).map((e) => e.id)
       )
     }
+
+    // Competition group sorting parity
+    assert.deepEqual(
+      panelApp
+        .buildCompetitionGroups(SYNTHETIC_ZH_SNAPSHOT, SYNTHETIC_ZH_SNAPSHOT.experiments, DEFAULT_UI_FILTERS)
+        .map((g) => g.slug),
+      buildCompetitionGroups(SYNTHETIC_ZH_SNAPSHOT, SYNTHETIC_ZH_SNAPSHOT.experiments, DEFAULT_UI_FILTERS).map(
+        (g) => g.slug
+      )
+    )
   })
 
   test('escapes XSS payloads in experiment titles, accounts, details, and blocks javascript: URLs', () => {
@@ -160,18 +192,26 @@ describe('HTML panel CSP compliance, XSS safety, parity, and 420px structure', (
     assert.match(degHtml, /当前展示上次成功缓存/)
     assert.match(degHtml, /Pure RSI Spectral V4 Multi-Modal Blend/)
 
-    // Pagination button renders when filtered items exceed PAGE_STEP (40)
+    // Pagination button renders in timeline mode when filtered items exceed PAGE_STEP (40)
     const manyExperiments = Array.from({ length: 48 }, (_, idx) => ({
       ...SYNTHETIC_SNAPSHOT.experiments[0],
       id: `sub:page-${idx}`,
       title: `Paged Exp ${idx}`
     }))
-    const pagedHtml = panelApp.renderBoardHtml(
+    const pagedTimelineHtml = panelApp.renderBoardHtml(
       { ...SYNTHETIC_SNAPSHOT, experiments: manyExperiments },
-      { ...DEFAULT_UI_FILTERS, visibleLimit: 40 },
+      { ...DEFAULT_UI_FILTERS, viewMode: 'timeline', visibleLimit: 40 },
       nowMs
     )
-    assert.match(pagedHtml, /显示更多（剩余 8 条）/)
+    assert.match(pagedTimelineHtml, /显示更多（剩余 8 条）/)
+
+    // Per-competition pagination renders in grouped mode when competition exceeds COMP_PAGE_STEP (12)
+    const pagedGroupedHtml = panelApp.renderBoardHtml(
+      { ...SYNTHETIC_SNAPSHOT, experiments: manyExperiments },
+      { ...DEFAULT_UI_FILTERS, viewMode: 'grouped' },
+      nowMs
+    )
+    assert.match(pagedGroupedHtml, /展开其余 36 条/)
   })
 
   test('renders running/failed status badges, null-account local chip, and large integer scores cleanly', () => {
@@ -213,7 +253,11 @@ describe('HTML panel CSP compliance, XSS safety, parity, and 420px structure', (
       ]
     }
 
-    const html = panelApp.renderBoardHtml(edgeSnap, { ...DEFAULT_UI_FILTERS }, nowMs)
+    const html = panelApp.renderBoardHtml(
+      edgeSnap,
+      { ...DEFAULT_UI_FILTERS, openCompetitions: { 'demo-spectral-2026': true } },
+      nowMs
+    )
     assert.match(html, /rsi-source-pill is-running/)
     assert.match(html, /RSI 运行中/)
     assert.match(html, /rsi-source-pill is-failed/)
@@ -237,10 +281,10 @@ describe('HTML panel CSP compliance, XSS safety, parity, and 420px structure', (
       return keys
     }
 
-    // 1. With live_docker_containers
+    // 1. With live_docker_containers in timeline mode (expanded global strip)
     const liveHtml = panelApp.renderBoardHtml(
       SYNTHETIC_LIVE_SNAPSHOT,
-      { ...DEFAULT_UI_FILTERS },
+      { ...DEFAULT_UI_FILTERS, viewMode: 'timeline' },
       nowMs
     )
     assert.match(liveHtml, /在跑 Docker: <span class="rsi-docker-count">2<\/span>/)
@@ -256,10 +300,10 @@ describe('HTML panel CSP compliance, XSS safety, parity, and 420px structure', (
     const liveKeys = collectMorphKeys(liveHtml)
     assert.equal(new Set(liveKeys).size, liveKeys.length)
 
-    // 2. Collapsed live Docker strip hides rows and shows expand toggle
+    // 2. Collapsed live Docker strip hides global rows and shows expand toggle
     const collapsedHtml = panelApp.renderBoardHtml(
       SYNTHETIC_LIVE_SNAPSHOT,
-      { ...DEFAULT_UI_FILTERS, dockerCollapsed: true },
+      { ...DEFAULT_UI_FILTERS, viewMode: 'timeline', dockerCollapsed: true },
       nowMs
     )
     assert.equal(collapsedHtml.includes('rsi-docker-list'), false)
@@ -277,7 +321,11 @@ describe('HTML panel CSP compliance, XSS safety, parity, and 420px structure', (
         }
       ]
     }
-    const staleHtml = panelApp.renderBoardHtml(staleSnap, { ...DEFAULT_UI_FILTERS }, nowMs)
+    const staleHtml = panelApp.renderBoardHtml(
+      staleSnap,
+      { ...DEFAULT_UI_FILTERS, viewMode: 'timeline' },
+      nowMs
+    )
     assert.equal(staleHtml.includes('RSI 运行中'), false)
     assert.match(staleHtml, /在跑 Docker: <span class="rsi-docker-count">0<\/span>/)
     assert.equal(staleHtml.includes('rsi-docker-list'), false)
@@ -304,10 +352,129 @@ describe('HTML panel CSP compliance, XSS safety, parity, and 420px structure', (
         }
       ]
     }
-    const xssDockerHtml = panelApp.renderBoardHtml(xssDockerSnap, { ...DEFAULT_UI_FILTERS }, nowMs)
+    const xssDockerHtml = panelApp.renderBoardHtml(
+      xssDockerSnap,
+      { ...DEFAULT_UI_FILTERS, viewMode: 'timeline' },
+      nowMs
+    )
     assert.equal(/<script>alert/i.test(xssDockerHtml), false)
     assert.equal(/<img src=x/i.test(xssDockerHtml), false)
     assert.equal(/<svg onload=/i.test(xssDockerHtml), false)
     assert.match(xssDockerHtml, /&lt;script&gt;alert/)
+  })
+
+  test('renders default grouped accordion view with zh_summary, account_bests capsules, scoped Docker model chips, viewMode toggle, and XSS protection', () => {
+    const nowMs = Date.parse('2026-12-09T12:01:00Z')
+    const collectMorphKeys = (html: string): string[] => {
+      const keys: string[] = []
+      const re = /data-morph-key="([^"]+)"/g
+      let m: RegExpExecArray | null
+      while ((m = re.exec(html)) !== null) {
+        keys.push(m[1])
+      }
+      return keys
+    }
+
+    // Default grouped mode: #1 competition (demo-spectral-2026, 2 running dockers) auto-expanded, #2 collapsed
+    const groupedHtml = panelApp.renderBoardHtml(
+      SYNTHETIC_ZH_SNAPSHOT,
+      {
+        ...DEFAULT_UI_FILTERS,
+        openDetails: { 'sub:9000101': true }
+      },
+      nowMs
+    )
+    assert.match(groupedHtml, /按赛题/)
+    assert.match(groupedHtml, /时间线/)
+    assert.match(groupedHtml, /data-morph-key="comp-group:demo-spectral-2026"/)
+    assert.match(groupedHtml, /data-morph-key="comp-body:demo-spectral-2026"/)
+    assert.equal(groupedHtml.includes('data-morph-key="comp-body:demo-tabular-2026"'), false)
+    // Competition Chinese progress card
+    assert.match(groupedHtml, /中文进展摘要/)
+    assert.match(groupedHtml, /谱图多模态融合已突破 OpenSOTA/)
+    assert.match(groupedHtml, /下一步聚焦/)
+    // Multi-account bests capsules
+    assert.match(groupedHtml, /data-morph-key="comp-acct:demo-spectral-2026:alice-main"/)
+    assert.match(groupedHtml, /LB 0\.542/)
+    assert.match(groupedHtml, /CV 0\.741/)
+    // Scoped Docker card shows non-truncated Brain & Worker model chips
+    assert.match(groupedHtml, /Brain: synthetic-brain-pro-longname/)
+    assert.match(groupedHtml, /Worker: synthetic-worker-qwen-35b-a3b/)
+    // Experiment zh_summary front + original English title inside drawer
+    assert.match(groupedHtml, /纯 RSI 谱图多模态 12 模型融合突破 SOTA/)
+    assert.match(groupedHtml, /公榜 0\.542 超越 OpenSOTA \+0\.011/)
+    assert.match(groupedHtml, /原始标题/)
+    assert.match(groupedHtml, /Pure RSI Spectral V4 Multi-Modal Blend/)
+    assert.equal(/\bNaN\b|\bundefined\b/.test(groupedHtml), false)
+
+    // Even when global Docker strip is ALSO expanded alongside grouped view, every morph key remains strictly unique
+    const bothOpenHtml = panelApp.renderBoardHtml(
+      SYNTHETIC_ZH_SNAPSHOT,
+      { ...DEFAULT_UI_FILTERS, dockerCollapsed: false },
+      nowMs
+    )
+    const bothKeys = collectMorphKeys(bothOpenHtml)
+    assert.equal(new Set(bothKeys).size, bothKeys.length)
+
+    // Timeline mode also surfaces zh_summary cleanly
+    const timelineHtml = panelApp.renderBoardHtml(
+      SYNTHETIC_ZH_SNAPSHOT,
+      { ...DEFAULT_UI_FILTERS, viewMode: 'timeline' },
+      nowMs
+    )
+    assert.match(timelineHtml, /纯 RSI 谱图多模态 12 模型融合突破 SOTA/)
+    assert.match(timelineHtml, /嵌套 OOF 目标编码 \+ 三路 GBDT Ridge 堆叠/)
+    assert.equal(/\bNaN\b|\bundefined\b/.test(timelineHtml), false)
+    const timelineKeys = collectMorphKeys(timelineHtml)
+    assert.equal(new Set(timelineKeys).size, timelineKeys.length)
+
+    // Prefs persistence defaults to grouped and preserves timeline
+    const mem: Record<string, string> = {}
+    const fakeStorage = {
+      getItem: (k: string) => mem[k] ?? null,
+      setItem: (k: string, v: string) => {
+        mem[k] = v
+      }
+    }
+    assert.equal(panelApp.loadPrefs(fakeStorage).viewMode, 'grouped')
+    panelApp.savePrefs({ ...DEFAULT_UI_FILTERS, viewMode: 'timeline' }, fakeStorage)
+    assert.equal(panelApp.loadPrefs(fakeStorage).viewMode, 'timeline')
+    assert.equal(panelApp.buildFilterSyncPayload({ viewMode: 'timeline' }).viewMode, 'timeline')
+    assert.equal(panelApp.buildFilterSyncPayload({}).viewMode, 'grouped')
+
+    // XSS payloads in zh_summary and account_bests are escaped
+    const xssZhSnap: RsiBoardSnapshot = {
+      ...SYNTHETIC_ZH_SNAPSHOT,
+      competitions: SYNTHETIC_ZH_SNAPSHOT.competitions.map((c, idx) =>
+        idx === 0
+          ? {
+              ...c,
+              zh_summary: {
+                overview: '<script>alert("zh-comp")</script>',
+                key_routes: ['<img src=x onerror=alert(1)>'],
+                next_focus: '<svg onload=alert(2)>'
+              }
+            }
+          : c
+      ),
+      experiments: SYNTHETIC_ZH_SNAPSHOT.experiments.map((e, idx) =>
+        idx === 0
+          ? {
+              ...e,
+              zh_summary: {
+                headline: '<script>alert("zh-exp")</script>',
+                method: '"><img src=x onerror=alert(3)>',
+                takeaway: '<svg onload=alert(4)>'
+              }
+            }
+          : e
+      )
+    }
+    const xssZhHtml = panelApp.renderBoardHtml(xssZhSnap, { ...DEFAULT_UI_FILTERS }, nowMs)
+    assert.equal(/<script>alert/i.test(xssZhHtml), false)
+    assert.equal(/<img src=x/i.test(xssZhHtml), false)
+    assert.equal(/<svg onload=/i.test(xssZhHtml), false)
+    assert.match(xssZhHtml, /&lt;script&gt;alert\(&quot;zh-comp&quot;\)/)
+    assert.match(xssZhHtml, /&lt;script&gt;alert\(&quot;zh-exp&quot;\)/)
   })
 })

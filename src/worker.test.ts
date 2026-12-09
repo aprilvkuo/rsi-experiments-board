@@ -6,7 +6,8 @@ import { assert, describe, mockHost, mountWorker, test } from 'orca/testing'
 import {
   buildOversizedSyntheticSnapshot,
   SYNTHETIC_API_PAYLOAD,
-  SYNTHETIC_LIVE_API_PAYLOAD
+  SYNTHETIC_LIVE_API_PAYLOAD,
+  SYNTHETIC_ZH_API_PAYLOAD
 } from './fixtures'
 import {
   buildApiRequestUrl,
@@ -249,6 +250,28 @@ describe('SSH safety, loopback SSRF guard, proxy bypass, and payload budget', ()
       assert.equal(parsedNull.experiments[0].details.notes_excerpt, 'Synthetic fallback note text')
     }
 
+    // Item-229 payload with zh_summary and account_bests parses cleanly and falls back for missing account_bests
+    const parsedZh = normalizeRsiPayload(SYNTHETIC_ZH_API_PAYLOAD)
+    assert.equal(parsedZh.ok, true)
+    if (parsedZh.ok) {
+      const spectralComp = parsedZh.competitions.find((c) => c.slug === 'demo-spectral-2026')
+      const tabComp = parsedZh.competitions.find((c) => c.slug === 'demo-tabular-2026')
+      assert.ok(spectralComp?.zh_summary?.overview?.includes('OpenSOTA'))
+      assert.equal(spectralComp?.zh_summary?.key_routes?.length, 3)
+      assert.ok(spectralComp?.zh_summary?.next_focus)
+      assert.equal(spectralComp?.account_bests?.length, 3)
+      // demo-tabular-2026 omitted account_bests in API -> computed dynamically with minimize direction
+      assert.ok(tabComp?.account_bests && tabComp.account_bests.length >= 2)
+      const tabBob = tabComp?.account_bests?.find((a) => a.account === 'bob-test')
+      assert.equal(tabBob?.best_public_score, 0.138)
+      const exp0 = parsedZh.experiments.find((e) => e.id === 'sub:9000101')
+      assert.ok(exp0?.zh_summary?.headline?.includes('12 模型融合'))
+      assert.ok(exp0?.zh_summary?.takeaway?.includes('0.542'))
+      // Experiments without zh_summary omit it cleanly (no null bloat)
+      const expNoZh = parsedZh.experiments.find((e) => e.id === 'sub:9000102')
+      assert.equal(expNoZh?.zh_summary, undefined)
+    }
+
     const bad = normalizeRsiPayload({ schema_version: 2, experiments: [] })
     assert.equal(bad.ok, false)
 
@@ -258,8 +281,8 @@ describe('SSH safety, loopback SSRF guard, proxy bypass, and payload budget', ()
     )
   })
 
-  test('enforces <200 KiB payload budget progressively while preserving live_docker_containers, pending & newest rows', () => {
-    const huge = buildOversizedSyntheticSnapshot(160, { withLiveDocker: true })
+  test('enforces <200 KiB payload budget progressively while preserving zh_summary, account_bests, live_docker_containers, pending & newest rows', () => {
+    const huge = buildOversizedSyntheticSnapshot(160, { withLiveDocker: true, withZhSummary: true })
     const rawBytes = measureSnapshotBytes(huge)
     assert.ok(rawBytes > 250 * 1024, `Expected oversized fixture > 250 KiB, got ${rawBytes}`)
 
@@ -272,12 +295,17 @@ describe('SSH safety, loopback SSRF guard, proxy bypass, and payload budget', ()
     assert.equal(trimmed.budget.totalCount, 160)
     assert.equal(trimmed.budget.returnedCount, trimmed.experiments.length)
 
-    // live_docker_containers and runningDockerCount must remain completely intact after trimming
+    // live_docker_containers, competition zh_summary, account_bests, and experiment zh_summary stay intact!
     assert.equal(trimmed.liveDockerAvailable, true)
     assert.equal(trimmed.runningDockerCount, 2)
     assert.equal(trimmed.liveDockerContainers.length, 2)
     assert.equal(trimmed.liveDockerContainers[0].container_name, 'rsi-spectral-gpu0')
     assert.equal(trimmed.liveDockerContainers[1].container_name, 'rsi-tabular-gpu1')
+    assert.ok(trimmed.competitions[0].zh_summary?.overview?.includes('OpenSOTA'))
+    assert.equal(trimmed.competitions[0].account_bests?.length, 3)
+    assert.ok(trimmed.experiments[0].zh_summary?.headline?.startsWith('中文实验标题'))
+    // Verbose English details were stripped/trimmed before touching zh_summary
+    assert.ok((trimmed.experiments[0].details.description?.length ?? 0) <= 160)
 
     // All pending rows must survive trimming
     const pendingIds = trimmed.experiments.filter((e) => e.status === 'pending').map((e) => e.id)
@@ -430,10 +458,16 @@ describe('Worker lifecycle, RPC roundtrips, SWR fallback & filter persistence', 
       const cmdRes = await worker.command(REFRESH_COMMAND_ID)
       assert.match(String(cmdRes), /RSI refresh failed/)
 
-      // Verify direct save/load atomic persistence helper including status='running'
+      // Verify direct save/load atomic persistence helper including status='running' and viewMode='timeline'
       assert.equal(
         savePersistedUiFilters(
-          { competition: 'all', account: 'alice-main', status: 'running', search: '' },
+          {
+            competition: 'all',
+            account: 'alice-main',
+            status: 'running',
+            search: '',
+            viewMode: 'timeline'
+          },
           filterCachePath
         ),
         true
@@ -441,6 +475,7 @@ describe('Worker lifecycle, RPC roundtrips, SWR fallback & filter persistence', 
       const reloaded = loadPersistedUiFilters(filterCachePath)
       assert.equal(reloaded.account, 'alice-main')
       assert.equal(reloaded.status, 'running')
+      assert.equal(reloaded.viewMode, 'timeline')
       await worker.deactivate()
     } finally {
       cleanupRef.fn?.()

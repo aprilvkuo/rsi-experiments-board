@@ -1,7 +1,9 @@
 import { assert, describe, test } from 'orca/testing'
-import { SYNTHETIC_LIVE_SNAPSHOT, SYNTHETIC_SNAPSHOT } from './fixtures'
+import { SYNTHETIC_LIVE_SNAPSHOT, SYNTHETIC_SNAPSHOT, SYNTHETIC_ZH_SNAPSHOT } from './fixtures'
 import {
+  buildCompetitionGroups,
   buildStatusBarSummary,
+  computeCompetitionAccountBests,
   computeKpiCounts,
   countActiveRunningDocker,
   DEFAULT_UI_FILTERS,
@@ -9,8 +11,10 @@ import {
   formatCompactScore,
   formatSignedDelta,
   getVerdictMeta,
+  isCompetitionExpanded,
   normalizeSotaVerdict,
-  normalizeUiFilterState
+  normalizeUiFilterState,
+  resolveCompetitionAccountBests
 } from './scoring'
 import type { RsiBoardSnapshot } from './types'
 
@@ -231,10 +235,126 @@ describe('RSI scoring, filtering, verdict mapping & status bar summary', () => {
     assert.equal(degradedErrOnly.visible, true)
     assert.equal(degradedErrOnly.tone, 'warning')
 
-    // Filter normalization handles invalid values safely
+    // Filter normalization handles invalid values safely and defaults viewMode='grouped'
     assert.deepEqual(
       normalizeUiFilterState({ status: 'bogus', competition: '', search: '  hi  ' }),
-      { competition: 'all', account: 'all', status: 'all', search: 'hi' }
+      { competition: 'all', account: 'all', status: 'all', search: 'hi', viewMode: 'grouped' }
     )
+    assert.equal(normalizeUiFilterState({ viewMode: 'timeline' }).viewMode, 'timeline')
+    assert.equal(normalizeUiFilterState({ viewMode: 'invalid' }).viewMode, 'grouped')
+  })
+
+  test('computes per-competition account_bests fallback honoring maximize vs minimize direction', () => {
+    const spectralComp = SYNTHETIC_SNAPSHOT.competitions[0]
+    const tabComp = SYNTHETIC_SNAPSHOT.competitions[1]
+
+    // Maximize competition: alice-main (main, 0.542) first, carol-test (0.525), bob-test (pending, CV 0.741)
+    const spectralBests = computeCompetitionAccountBests(spectralComp, SYNTHETIC_SNAPSHOT.experiments)
+    assert.deepEqual(
+      spectralBests.map((a) => a.account),
+      ['alice-main', 'carol-test', 'bob-test']
+    )
+    assert.equal(spectralBests[0].best_public_score, 0.542)
+    assert.equal(spectralBests[0].submitted_count, 1)
+    assert.equal(spectralBests[0].total_count, 2)
+    assert.equal(spectralBests[2].best_public_score, null)
+    assert.equal(spectralBests[2].best_cv_score, 0.741)
+
+    // Minimize competition (RMSE): lower score is better; main account still pinned first, then bob-test (0.138)
+    const tabWithExtra = [
+      ...SYNTHETIC_SNAPSHOT.experiments,
+      {
+        ...SYNTHETIC_SNAPSHOT.experiments[2],
+        id: 'sub:9000199',
+        account: 'bob-test',
+        public_score: 0.145,
+        cv_score: 0.144
+      }
+    ]
+    const tabBests = computeCompetitionAccountBests(tabComp, tabWithExtra)
+    assert.deepEqual(
+      tabBests.map((a) => a.account),
+      ['alice-main', 'bob-test', 'dave-test']
+    )
+    assert.equal(tabBests[0].best_public_score, 0.142)
+    // Minimize keeps 0.138 over 0.145 for bob-test
+    assert.equal(tabBests[1].best_public_score, 0.138)
+    assert.equal(tabBests[1].best_cv_score, 0.1365)
+    assert.equal(tabBests[2].best_public_score, null)
+    assert.equal(tabBests[2].best_cv_score, 0.1455)
+
+    // resolveCompetitionAccountBests prefers API account_bests when present
+    const resolvedFromApi = resolveCompetitionAccountBests(
+      SYNTHETIC_ZH_SNAPSHOT.competitions[0],
+      SYNTHETIC_ZH_SNAPSHOT.experiments
+    )
+    assert.equal(resolvedFromApi[0].account, 'alice-main')
+    assert.equal(resolvedFromApi[0].best_public_score, 0.542)
+  })
+
+  test('sorts competition groups by running_docker_count > latest timestamp > total count and applies default expansion rules', () => {
+    // Make tabular have a newer timestamp than spectral, while spectral has running_docker_count=2
+    const customSnap: RsiBoardSnapshot = {
+      ...SYNTHETIC_ZH_SNAPSHOT,
+      experiments: SYNTHETIC_ZH_SNAPSHOT.experiments.map((e) =>
+        e.id === 'sub:9000103' ? { ...e, timestamp: '2026-12-09T23:59:00Z' } : e
+      )
+    }
+    const groups = buildCompetitionGroups(customSnap, customSnap.experiments, DEFAULT_UI_FILTERS)
+    assert.deepEqual(
+      groups.map((g) => g.slug),
+      ['demo-spectral-2026', 'demo-tabular-2026']
+    )
+    assert.equal(groups[0].runningDockerCount, 2)
+    assert.equal(groups[0].verdict, 'beat')
+    assert.equal(groups[1].verdict, 'beat')
+
+    // Without running dockers, newer timestamp ranks first
+    const noDockerSnap: RsiBoardSnapshot = {
+      ...customSnap,
+      liveDockerAvailable: false,
+      runningDockerCount: 0,
+      liveDockerContainers: [],
+      competitions: customSnap.competitions.map((c) => ({ ...c, running_docker_count: 0 }))
+    }
+    const noDockerGroups = buildCompetitionGroups(noDockerSnap, noDockerSnap.experiments, DEFAULT_UI_FILTERS)
+    assert.deepEqual(
+      noDockerGroups.map((g) => g.slug),
+      ['demo-tabular-2026', 'demo-spectral-2026']
+    )
+
+    // Default expansion: #0 expanded, #1 collapsed when unfiltered
+    assert.equal(isCompetitionExpanded('a', 0, 4, {}, DEFAULT_UI_FILTERS), true)
+    assert.equal(isCompetitionExpanded('b', 1, 4, {}, DEFAULT_UI_FILTERS), false)
+    // Manual override is respected
+    assert.equal(isCompetitionExpanded('a', 0, 4, { a: false }, DEFAULT_UI_FILTERS), false)
+    assert.equal(isCompetitionExpanded('b', 1, 4, { b: true }, DEFAULT_UI_FILTERS), true)
+    // Narrowed active filter (<= 2 matching groups) auto-expands all visible groups
+    const activeFilter = { ...DEFAULT_UI_FILTERS, status: 'beat' as const }
+    assert.equal(isCompetitionExpanded('b', 1, 2, {}, activeFilter), true)
+    assert.equal(isCompetitionExpanded('c', 2, 3, {}, activeFilter), false)
+  })
+
+  test('matches keyword search across experiment zh_summary and competition zh_summary fields', () => {
+    const byExpZh = filterExperiments(
+      SYNTHETIC_ZH_SNAPSHOT.experiments,
+      { ...DEFAULT_UI_FILTERS, search: '排序校准 后处理' },
+      undefined,
+      SYNTHETIC_ZH_SNAPSHOT.competitions
+    )
+    assert.deepEqual(
+      byExpZh.map((e) => e.id),
+      ['sub:9000101']
+    )
+
+    // Matches competition zh_summary.next_focus / overview
+    const byCompZh = filterExperiments(
+      SYNTHETIC_ZH_SNAPSHOT.experiments,
+      { ...DEFAULT_UI_FILTERS, search: '排查特征交互高阶项过拟合' },
+      undefined,
+      SYNTHETIC_ZH_SNAPSHOT.competitions
+    )
+    assert.equal(byCompZh.length, 3)
+    assert.ok(byCompZh.every((e) => e.competition === 'demo-tabular-2026'))
   })
 })

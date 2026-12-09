@@ -5,6 +5,7 @@
   const FILTER_SYNC_DEBOUNCE_MS = 200
   const PREFS_STORAGE_KEY = 'rsi_board_ui_prefs_v1'
   const PAGE_STEP = 40
+  const COMP_PAGE_STEP = 12
 
   const STATUS_FILTERS = [
     { value: 'all', label: '全部' },
@@ -21,7 +22,8 @@
     competition: 'all',
     account: 'all',
     status: 'all',
-    search: ''
+    search: '',
+    viewMode: 'grouped'
   }
 
   function escapeHtml(val) {
@@ -40,6 +42,10 @@
     return trimmed
   }
 
+  function normalizeViewMode(raw) {
+    return raw === 'timeline' ? 'timeline' : 'grouped'
+  }
+
   function loadPrefs(storage) {
     const store = storage || (typeof localStorage !== 'undefined' ? localStorage : null)
     if (!store) return { ...DEFAULT_FILTERS }
@@ -52,7 +58,8 @@
         competition: typeof parsed.competition === 'string' && parsed.competition ? parsed.competition : 'all',
         account: typeof parsed.account === 'string' && parsed.account ? parsed.account : 'all',
         status: VALID_STATUS.has(parsed.status) ? parsed.status : 'all',
-        search: ''
+        search: '',
+        viewMode: normalizeViewMode(parsed.viewMode)
       }
     } catch {
       return { ...DEFAULT_FILTERS }
@@ -68,7 +75,8 @@
         JSON.stringify({
           competition: prefs.competition || 'all',
           account: prefs.account || 'all',
-          status: VALID_STATUS.has(prefs.status) ? prefs.status : 'all'
+          status: VALID_STATUS.has(prefs.status) ? prefs.status : 'all',
+          viewMode: normalizeViewMode(prefs.viewMode)
         })
       )
     } catch {
@@ -224,14 +232,22 @@
     )
   }
 
-  function matchesSearch(exp, query) {
+  function matchesSearch(exp, query, compZhSummary) {
     const trimmed = String(query || '').trim().toLowerCase()
     if (!trimmed) return true
     const tokens = trimmed.split(/\s+/).filter(Boolean)
     if (tokens.length === 0) return true
+    const expZh = exp.zh_summary || null
+    const compZh = compZhSummary || null
     const parts = [
       exp.title,
       exp.method_summary,
+      expZh && expZh.headline,
+      expZh && expZh.method,
+      expZh && expZh.takeaway,
+      compZh && compZh.overview,
+      ...(compZh && Array.isArray(compZh.key_routes) ? compZh.key_routes : []),
+      compZh && compZh.next_focus,
       exp.run_id,
       exp.submission_ref,
       exp.competition,
@@ -250,10 +266,20 @@
     return tokens.every((tok) => haystack.includes(tok))
   }
 
-  function filterExperiments(experiments, filters, dockerCtx) {
+  function filterExperiments(experiments, filters, dockerCtx, competitions) {
     const list = Array.isArray(experiments) ? experiments : []
     const liveAvailable = Boolean(dockerCtx && dockerCtx.liveDockerAvailable)
     const liveContainers = dockerCtx && dockerCtx.liveDockerContainers
+    const compZhMap = new Map()
+    if (Array.isArray(competitions)) {
+      for (let i = 0; i < competitions.length; i += 1) {
+        const comp = competitions[i]
+        if (comp && comp.slug && comp.zh_summary) {
+          compZhMap.set(comp.slug, comp.zh_summary)
+        }
+      }
+    }
+
     return list.filter((exp) => {
       if (filters.competition !== 'all' && exp.competition !== filters.competition) return false
       if (filters.account !== 'all' && (exp.account || '') !== filters.account) return false
@@ -267,7 +293,9 @@
       if (filters.status === 'pending' && !isPendingExperiment(exp)) return false
       if (filters.status === 'beat' && exp.sota_verdict !== 'beat') return false
       if (filters.status === 'pure_rsi' && !isPureRsiExperiment(exp)) return false
-      if (filters.search && !matchesSearch(exp, filters.search)) return false
+      if (filters.search && !matchesSearch(exp, filters.search, compZhMap.get(exp.competition))) {
+        return false
+      }
       return true
     })
   }
@@ -309,6 +337,265 @@
       pureRsiRuns,
       runningDocker: typeof runningDockerCount === 'number' ? runningDockerCount : 0
     }
+  }
+
+  function isBetterScore(candidate, current, direction) {
+    if (typeof candidate !== 'number' || !Number.isFinite(candidate)) return false
+    if (current === null || current === undefined || typeof current !== 'number' || !Number.isFinite(current)) {
+      return true
+    }
+    return direction === 'minimize' ? candidate < current : candidate > current
+  }
+
+  function compareScoreBetter(a, b, direction) {
+    const aValid = typeof a === 'number' && Number.isFinite(a)
+    const bValid = typeof b === 'number' && Number.isFinite(b)
+    if (aValid && !bValid) return -1
+    if (!aValid && bValid) return 1
+    if (!aValid && !bValid) return 0
+    if (a === b) return 0
+    return direction === 'minimize' ? a - b : b - a
+  }
+
+  function sortAccountBests(items, direction) {
+    return [...items].sort((a, b) => {
+      const aMain = a.account_role === 'main' ? 1 : 0
+      const bMain = b.account_role === 'main' ? 1 : 0
+      if (aMain !== bMain) return bMain - aMain
+
+      const pubCmp = compareScoreBetter(a.best_public_score, b.best_public_score, direction)
+      if (pubCmp !== 0) return pubCmp
+
+      const cvCmp = compareScoreBetter(a.best_cv_score, b.best_cv_score, direction)
+      if (cvCmp !== 0) return cvCmp
+
+      const subDiff = Number(b.submitted_count || 0) - Number(a.submitted_count || 0)
+      if (subDiff !== 0) return subDiff
+
+      const totDiff = Number(b.total_count || 0) - Number(a.total_count || 0)
+      if (totDiff !== 0) return totDiff
+
+      return String(a.account || '').localeCompare(String(b.account || ''))
+    })
+  }
+
+  function computeCompetitionAccountBests(competition, experiments) {
+    const byAccount = new Map()
+    const direction = competition.direction === 'minimize' ? 'minimize' : 'maximize'
+    for (let i = 0; i < experiments.length; i += 1) {
+      const exp = experiments[i]
+      if (!exp || exp.competition !== competition.slug) continue
+      const account = typeof exp.account === 'string' ? exp.account.trim() : ''
+      if (!account) continue
+      let entry = byAccount.get(account)
+      if (!entry) {
+        entry = {
+          account,
+          account_role: exp.account_role || 'test',
+          account_label: exp.account_label || (exp.account_role === 'main' ? '主号' : '测试号'),
+          best_public_score: null,
+          best_cv_score: null,
+          submitted_count: 0,
+          total_count: 0
+        }
+        byAccount.set(account, entry)
+      }
+      if (exp.account_role === 'main') {
+        entry.account_role = 'main'
+        entry.account_label = exp.account_label || '主号'
+      }
+      entry.total_count += 1
+      if (isSubmittedExperiment(exp)) {
+        entry.submitted_count += 1
+      }
+      if (typeof exp.public_score === 'number' && isBetterScore(exp.public_score, entry.best_public_score, direction)) {
+        entry.best_public_score = exp.public_score
+      }
+      if (typeof exp.cv_score === 'number' && isBetterScore(exp.cv_score, entry.best_cv_score, direction)) {
+        entry.best_cv_score = exp.cv_score
+      }
+    }
+    return sortAccountBests(Array.from(byAccount.values()), direction)
+  }
+
+  function resolveCompetitionAccountBests(competition, allExperiments) {
+    const direction = competition.direction === 'minimize' ? 'minimize' : 'maximize'
+    if (Array.isArray(competition.account_bests) && competition.account_bests.length > 0) {
+      return sortAccountBests(competition.account_bests, direction)
+    }
+    return computeCompetitionAccountBests(competition, allExperiments)
+  }
+
+  function computeCompetitionVerdict(bestOwnScore, openSotaScore, direction, pendingCount) {
+    if (
+      typeof bestOwnScore === 'number' &&
+      Number.isFinite(bestOwnScore) &&
+      typeof openSotaScore === 'number' &&
+      Number.isFinite(openSotaScore)
+    ) {
+      const delta = bestOwnScore - openSotaScore
+      if (Math.abs(delta) <= 1e-9) {
+        return { deltaOpenSota: 0, verdict: 'tied' }
+      }
+      const beats = direction === 'minimize' ? delta < 0 : delta > 0
+      return { deltaOpenSota: delta, verdict: beats ? 'beat' : 'behind' }
+    }
+    if (Number(pendingCount || 0) > 0) {
+      return { deltaOpenSota: null, verdict: 'pending' }
+    }
+    return { deltaOpenSota: null, verdict: 'local_only' }
+  }
+
+  function buildCompetitionGroups(snap, filteredExperiments, filters) {
+    const allExperiments = Array.isArray(snap.experiments) ? snap.experiments : []
+    const allExpsByComp = new Map()
+    for (let i = 0; i < allExperiments.length; i += 1) {
+      const exp = allExperiments[i]
+      const list = allExpsByComp.get(exp.competition)
+      if (list) list.push(exp)
+      else allExpsByComp.set(exp.competition, [exp])
+    }
+
+    const filteredByComp = new Map()
+    for (let i = 0; i < filteredExperiments.length; i += 1) {
+      const exp = filteredExperiments[i]
+      const list = filteredByComp.get(exp.competition)
+      if (list) list.push(exp)
+      else filteredByComp.set(exp.competition, [exp])
+    }
+
+    const dockerByComp = new Map()
+    if (snap.liveDockerAvailable && Array.isArray(snap.liveDockerContainers)) {
+      for (let i = 0; i < snap.liveDockerContainers.length; i += 1) {
+        const c = snap.liveDockerContainers[i]
+        if (!c || !c.competition) continue
+        const list = dockerByComp.get(c.competition)
+        if (list) list.push(c)
+        else dockerByComp.set(c.competition, [c])
+      }
+    }
+
+    const compMap = new Map()
+    const competitions = Array.isArray(snap.competitions) ? snap.competitions : []
+    for (let i = 0; i < competitions.length; i += 1) {
+      const comp = competitions[i]
+      if (comp && comp.slug) compMap.set(comp.slug, comp)
+    }
+
+    for (let i = 0; i < allExperiments.length; i += 1) {
+      const exp = allExperiments[i]
+      if (!compMap.has(exp.competition)) {
+        const compExps = allExpsByComp.get(exp.competition) || []
+        const dockers = dockerByComp.get(exp.competition) || []
+        compMap.set(exp.competition, {
+          slug: exp.competition,
+          title: exp.competition_title || exp.competition,
+          metric: exp.metric || '',
+          direction: exp.direction || 'maximize',
+          open_sota_score: exp.open_sota_score ?? null,
+          main_best_score: null,
+          all_own_best_score: null,
+          all_own_best_account: null,
+          count: compExps.length,
+          submitted_count: compExps.filter(isSubmittedExperiment).length,
+          pending_count: compExps.filter(isPendingExperiment).length,
+          running_docker_count: dockers.length,
+          running_docker_names: dockers.map((d) => d.container_name)
+        })
+      }
+    }
+
+    const activeFilters = hasActiveFilters(filters)
+    const groups = []
+
+    compMap.forEach((comp, slug) => {
+      const matched = filteredByComp.get(slug) || []
+      const allForComp = allExpsByComp.get(slug) || []
+      const dockers = dockerByComp.get(slug) || []
+      const runningDockerCount = snap.liveDockerAvailable
+        ? Math.max(Number(comp.running_docker_count || 0), dockers.length)
+        : 0
+
+      if (activeFilters) {
+        if (matched.length === 0) return
+      } else if (allForComp.length === 0 && runningDockerCount === 0 && Number(comp.count || 0) === 0) {
+        return
+      }
+
+      let latestTs = 0
+      const tsSource = matched.length > 0 ? matched : allForComp
+      for (let i = 0; i < tsSource.length; i += 1) {
+        const exp = tsSource[i]
+        if (!exp.timestamp) continue
+        const parsed = Date.parse(exp.timestamp)
+        if (Number.isFinite(parsed) && parsed > latestTs) {
+          latestTs = parsed
+        }
+      }
+
+      let bestOwnScore =
+        comp.all_own_best_score !== null && comp.all_own_best_score !== undefined
+          ? comp.all_own_best_score
+          : comp.main_best_score !== null && comp.main_best_score !== undefined
+            ? comp.main_best_score
+            : null
+
+      const direction = comp.direction === 'minimize' ? 'minimize' : 'maximize'
+      if (bestOwnScore === null) {
+        for (let i = 0; i < allForComp.length; i += 1) {
+          const exp = allForComp[i]
+          if (typeof exp.public_score === 'number' && isBetterScore(exp.public_score, bestOwnScore, direction)) {
+            bestOwnScore = exp.public_score
+          }
+        }
+      }
+
+      const verdictRes = computeCompetitionVerdict(
+        bestOwnScore,
+        comp.open_sota_score,
+        direction,
+        comp.pending_count
+      )
+
+      groups.push({
+        slug,
+        competition: comp,
+        experiments: matched,
+        allExperimentsCount: Math.max(Number(comp.count || 0), allForComp.length),
+        runningDockerCount,
+        dockerContainers: dockers,
+        accountBests: resolveCompetitionAccountBests(comp, allForComp),
+        latestTimestampMs: latestTs,
+        bestOwnScore,
+        deltaOpenSota: verdictRes.deltaOpenSota,
+        verdict: verdictRes.verdict
+      })
+    })
+
+    groups.sort((a, b) => {
+      if (a.runningDockerCount !== b.runningDockerCount) {
+        return b.runningDockerCount - a.runningDockerCount
+      }
+      if (a.latestTimestampMs !== b.latestTimestampMs) {
+        return b.latestTimestampMs - a.latestTimestampMs
+      }
+      if (a.allExperimentsCount !== b.allExperimentsCount) {
+        return b.allExperimentsCount - a.allExperimentsCount
+      }
+      return a.slug.localeCompare(b.slug)
+    })
+
+    return groups
+  }
+
+  function isCompetitionExpanded(slug, index, totalGroups, openCompetitions, filters) {
+    if (openCompetitions && Object.prototype.hasOwnProperty.call(openCompetitions, slug)) {
+      return Boolean(openCompetitions[slug])
+    }
+    if (hasActiveFilters(filters) && totalGroups <= 2) {
+      return true
+    }
+    return index === 0
   }
 
   function formatCompactTime(iso, nowMs) {
@@ -422,7 +709,72 @@
     return filters.competition === targetComp && filters.search.trim() === targetSearch
   }
 
-  function renderLiveDockerPanel(snap, filters, uiState) {
+  function renderDockerModelChips(container) {
+    const brain = container.brain_model ? String(container.brain_model).trim() : ''
+    const worker = container.worker_model ? String(container.worker_model).trim() : ''
+    if (!brain && !worker) return ''
+    if (brain && worker && brain !== worker) {
+      return `
+        <div class="rsi-docker-models-row" title="${escapeHtml(`${brain} / ${worker}`)}">
+          <span class="rsi-docker-model-chip">Brain: ${escapeHtml(brain)}</span>
+          <span class="rsi-docker-model-chip">Worker: ${escapeHtml(worker)}</span>
+        </div>
+      `
+    }
+    const single = brain || worker
+    return `
+      <div class="rsi-docker-models-row" title="${escapeHtml(single)}">
+        <span class="rsi-docker-model-chip">${escapeHtml(single)}</span>
+      </div>
+    `
+  }
+
+  function renderDockerCard(c, filters, activeDockerContainer, opts) {
+    const scoped = Boolean(opts && opts.scoped)
+    const morphKey =
+      opts && opts.morphKey ? opts.morphKey : `docker:${c.container_name}`
+    const compLabel = c.competition_title || c.competition || '未关联赛题'
+    const stageBadge = formatDockerStageBadge(c)
+    const modelsText = formatDockerModels(c)
+    const uptimeText = c.uptime || c.status_text || ''
+    const isSelected = isDockerRowSelected(c, filters, activeDockerContainer)
+    const rowTitleParts = [c.container_name]
+    if (c.competition_title || c.competition) rowTitleParts.push(c.competition_title || c.competition)
+    if (c.run_id) rowTitleParts.push(`run_id: ${c.run_id}`)
+    if (c.gpu_slot) rowTitleParts.push(`GPU: ${c.gpu_slot}`)
+    if (modelsText) rowTitleParts.push(`模型: ${modelsText}`)
+    const rowTitle = `${rowTitleParts.join(' · ')}（点击按该容器筛选）`
+
+    return `
+      <button
+        type="button"
+        class="rsi-docker-row${scoped ? ' rsi-comp-docker-card' : ''}${isSelected ? ' is-active' : ''}"
+        data-action="filter-docker"
+        data-docker-name="${escapeHtml(c.container_name)}"
+        data-docker-comp="${escapeHtml(c.competition || '')}"
+        data-docker-run="${escapeHtml(c.run_id || '')}"
+        data-morph-key="${escapeHtml(morphKey)}"
+        title="${escapeHtml(rowTitle)}"
+      >
+        <div class="rsi-docker-row-top">
+          <div class="rsi-docker-name-wrap">
+            <span class="rsi-pulse-dot" aria-hidden="true"></span>
+            <span class="rsi-docker-name">${escapeHtml(c.container_name)}</span>
+            ${c.gpu_slot ? `<span class="rsi-docker-gpu">${escapeHtml(c.gpu_slot)}</span>` : ''}
+          </div>
+          ${uptimeText ? `<span class="rsi-docker-uptime">${escapeHtml(uptimeText)}</span>` : ''}
+        </div>
+        <div class="rsi-docker-row-meta">
+          ${!scoped ? `<span class="rsi-docker-comp" title="${escapeHtml(compLabel)}">${escapeHtml(compLabel)}</span>` : ''}
+          ${stageBadge ? `<span class="rsi-docker-stage" title="${escapeHtml(stageBadge)}">${escapeHtml(stageBadge)}</span>` : ''}
+          ${!scoped && modelsText ? `<span class="rsi-docker-models" title="${escapeHtml(modelsText)}">${escapeHtml(modelsText)}</span>` : ''}
+        </div>
+        ${scoped ? renderDockerModelChips(c) : ''}
+      </button>
+    `
+  }
+
+  function renderLiveDockerPanel(snap, filters, uiState, viewMode) {
     const liveAvailable = Boolean(snap.liveDockerAvailable)
     const containers = Array.isArray(snap.liveDockerContainers) ? snap.liveDockerContainers : []
     const runningCount = liveAvailable
@@ -433,7 +785,10 @@
         )
       : 0
     const isLive = runningCount > 0
-    const collapsed = Boolean(uiState.dockerCollapsed)
+    const collapsed =
+      typeof uiState.dockerCollapsed === 'boolean'
+        ? uiState.dockerCollapsed
+        : viewMode === 'grouped'
     const activeDockerContainer = uiState.activeDockerContainer || null
 
     const rowsHtml =
@@ -441,45 +796,7 @@
         ? `
           <div class="rsi-docker-list" data-morph-key="live-docker-list">
             ${containers
-              .map((c) => {
-                const compLabel = c.competition_title || c.competition || '未关联赛题'
-                const stageBadge = formatDockerStageBadge(c)
-                const modelsText = formatDockerModels(c)
-                const uptimeText = c.uptime || c.status_text || ''
-                const isSelected = isDockerRowSelected(c, filters, activeDockerContainer)
-                const rowTitleParts = [c.container_name]
-                if (c.competition_title || c.competition) rowTitleParts.push(c.competition_title || c.competition)
-                if (c.run_id) rowTitleParts.push(`run_id: ${c.run_id}`)
-                if (c.gpu_slot) rowTitleParts.push(`GPU: ${c.gpu_slot}`)
-                if (modelsText) rowTitleParts.push(`模型: ${modelsText}`)
-                const rowTitle = `${rowTitleParts.join(' · ')}（点击按该容器筛选）`
-                return `
-                  <button
-                    type="button"
-                    class="rsi-docker-row${isSelected ? ' is-active' : ''}"
-                    data-action="filter-docker"
-                    data-docker-name="${escapeHtml(c.container_name)}"
-                    data-docker-comp="${escapeHtml(c.competition || '')}"
-                    data-docker-run="${escapeHtml(c.run_id || '')}"
-                    data-morph-key="docker:${escapeHtml(c.container_name)}"
-                    title="${escapeHtml(rowTitle)}"
-                  >
-                    <div class="rsi-docker-row-top">
-                      <div class="rsi-docker-name-wrap">
-                        <span class="rsi-pulse-dot" aria-hidden="true"></span>
-                        <span class="rsi-docker-name">${escapeHtml(c.container_name)}</span>
-                        ${c.gpu_slot ? `<span class="rsi-docker-gpu">${escapeHtml(c.gpu_slot)}</span>` : ''}
-                      </div>
-                      ${uptimeText ? `<span class="rsi-docker-uptime">${escapeHtml(uptimeText)}</span>` : ''}
-                    </div>
-                    <div class="rsi-docker-row-meta">
-                      <span class="rsi-docker-comp" title="${escapeHtml(compLabel)}">${escapeHtml(compLabel)}</span>
-                      ${stageBadge ? `<span class="rsi-docker-stage" title="${escapeHtml(stageBadge)}">${escapeHtml(stageBadge)}</span>` : ''}
-                      ${modelsText ? `<span class="rsi-docker-models" title="${escapeHtml(modelsText)}">${escapeHtml(modelsText)}</span>` : ''}
-                    </div>
-                  </button>
-                `
-              })
+              .map((c) => renderDockerCard(c, filters, activeDockerContainer, { scoped: false }))
               .join('')}
           </div>
         `
@@ -535,12 +852,14 @@
       competition: uiState.competition || 'all',
       account: uiState.account || 'all',
       status: VALID_STATUS.has(uiState.status) ? uiState.status : 'all',
-      search: String(uiState.search || '').trim()
+      search: String(uiState.search || '').trim(),
+      viewMode: normalizeViewMode(uiState.viewMode)
     }
   }
 
   function renderDetailDrawer(exp) {
     const details = exp.details || {}
+    const zh = exp.zh_summary || null
     const flags = []
     if (exp.oof_exists) flags.push('<span class="rsi-flag-chip is-ok">OOF 就绪</span>')
     if (exp.pred_exists) flags.push('<span class="rsi-flag-chip is-ok">Pred 就绪</span>')
@@ -549,10 +868,18 @@
     if (details.failure_reason) flags.push('<span class="rsi-flag-chip is-err">含异常记录</span>')
 
     const textBlocks = []
+    if (zh && zh.headline && exp.title && zh.headline !== exp.title) {
+      textBlocks.push(`
+        <div class="rsi-detail-block">
+          <div class="rsi-detail-label">原始标题</div>
+          <div class="rsi-detail-text">${escapeHtml(exp.title)}</div>
+        </div>
+      `)
+    }
     if (exp.method_summary) {
       textBlocks.push(`
         <div class="rsi-detail-block">
-          <div class="rsi-detail-label">方法摘要</div>
+          <div class="rsi-detail-label">${zh && zh.method ? '原始方法摘要' : '方法摘要'}</div>
           <div class="rsi-detail-text">${escapeHtml(exp.method_summary)}</div>
         </div>
       `)
@@ -667,7 +994,8 @@
     `
   }
 
-  function renderExperimentCard(exp, isOpen, nowMs, dockerCtx) {
+  function renderExperimentCard(exp, isOpen, nowMs, dockerCtx, opts) {
+    const hideCompChip = Boolean(opts && opts.hideCompChip)
     const verdict = getVerdictMeta(exp.sota_verdict)
     const sourceBadge = getSourceBadge(
       exp,
@@ -681,6 +1009,11 @@
       : exp.account_label && exp.account_label !== '其他' && exp.account_role !== 'unknown'
         ? exp.account_label
         : '本地'
+
+    const zh = exp.zh_summary || null
+    const displayHeadline = (zh && zh.headline) || exp.title || exp.run_id || exp.id
+    const displayMethod = (zh && zh.method) || exp.method_summary || null
+    const displayTakeaway = (zh && zh.takeaway) || null
 
     const modelList = Array.isArray(exp.model_families) ? exp.model_families : []
     const tagList = Array.isArray(exp.optimization_tags) ? exp.optimization_tags : []
@@ -719,7 +1052,11 @@
         <div class="rsi-card-main">
           <div class="rsi-card-head">
             <div class="rsi-card-head-left">
-              <span class="rsi-comp-chip" title="${escapeHtml(exp.competition_title || exp.competition)}">${escapeHtml(shortCompetitionName(exp))}</span>
+              ${
+                !hideCompChip
+                  ? `<span class="rsi-comp-chip" title="${escapeHtml(exp.competition_title || exp.competition)}">${escapeHtml(shortCompetitionName(exp))}</span>`
+                  : ''
+              }
               <span class="rsi-acct-chip${isMainAcct ? ' is-main' : ''}" title="${escapeHtml(acctDisplay)}">${escapeHtml(acctDisplay)}</span>
             </div>
             <div class="rsi-card-head-right">
@@ -732,8 +1069,18 @@
 
           <button type="button" class="rsi-card-toggle" data-action="toggle-detail" data-exp-id="${escapeHtml(exp.id)}" aria-expanded="${isOpen ? 'true' : 'false'}">
             <div class="rsi-card-title-wrap">
-              <div class="rsi-card-title">${escapeHtml(exp.title || exp.run_id || exp.id)}</div>
-              ${exp.method_summary ? `<div class="rsi-card-method" title="${escapeHtml(exp.method_summary)}">${escapeHtml(exp.method_summary)}</div>` : ''}
+              <div class="rsi-card-title">${escapeHtml(displayHeadline)}</div>
+              ${displayMethod ? `<div class="rsi-card-method" title="${escapeHtml(displayMethod)}">${escapeHtml(displayMethod)}</div>` : ''}
+              ${
+                displayTakeaway
+                  ? `
+                    <div class="rsi-card-takeaway">
+                      <span class="rsi-card-takeaway-tag">结论</span>
+                      <span class="rsi-card-takeaway-text">${escapeHtml(displayTakeaway)}</span>
+                    </div>
+                  `
+                  : ''
+              }
             </div>
             <span class="rsi-chevron${isOpen ? ' is-open' : ''}" aria-hidden="true">▸</span>
           </button>
@@ -757,13 +1104,6 @@
           <div class="rsi-metrics">
             <div class="rsi-metric-cell">
               <div class="rsi-metric-head">
-                <span>CV</span>
-                ${exp.cv_scheme ? `<span class="rsi-metric-hint" title="${escapeHtml(exp.cv_scheme)}">${escapeHtml(exp.cv_scheme)}</span>` : ''}
-              </div>
-              <div class="rsi-metric-val">${escapeHtml(formatCompactScore(exp.cv_score))}</div>
-            </div>
-            <div class="rsi-metric-cell">
-              <div class="rsi-metric-head">
                 <span>${lbLabel}</span>
                 ${lbHint ? `<span class="rsi-metric-hint">${escapeHtml(lbHint)}</span>` : ''}
               </div>
@@ -776,6 +1116,13 @@
               </div>
               <div class="rsi-metric-val">${escapeHtml(deltaDisplay)}</div>
             </div>
+            <div class="rsi-metric-cell">
+              <div class="rsi-metric-head">
+                <span>CV</span>
+                ${exp.cv_scheme ? `<span class="rsi-metric-hint" title="${escapeHtml(exp.cv_scheme)}">${escapeHtml(exp.cv_scheme)}</span>` : ''}
+              </div>
+              <div class="rsi-metric-val">${escapeHtml(formatCompactScore(exp.cv_score))}</div>
+            </div>
           </div>
         </div>
         ${isOpen ? renderDetailDrawer(exp) : ''}
@@ -783,15 +1130,260 @@
     `
   }
 
+  function renderCompetitionZhCard(slug, zhSummary) {
+    if (!zhSummary || typeof zhSummary !== 'object') return ''
+    const overview = typeof zhSummary.overview === 'string' && zhSummary.overview.trim() ? zhSummary.overview.trim() : null
+    const routes = Array.isArray(zhSummary.key_routes)
+      ? zhSummary.key_routes.filter((r) => typeof r === 'string' && r.trim())
+      : []
+    const nextFocus =
+      typeof zhSummary.next_focus === 'string' && zhSummary.next_focus.trim()
+        ? zhSummary.next_focus.trim()
+        : null
+    if (!overview && routes.length === 0 && !nextFocus) return ''
+
+    return `
+      <div class="rsi-comp-zh-card" data-morph-key="comp-zh:${escapeHtml(slug)}">
+        <div class="rsi-comp-zh-head">
+          <span class="rsi-comp-zh-badge">中文进展摘要</span>
+        </div>
+        ${overview ? `<div class="rsi-comp-zh-overview">${escapeHtml(overview)}</div>` : ''}
+        ${
+          routes.length > 0
+            ? `
+              <div class="rsi-zh-routes">
+                ${routes.map((r) => `<span class="rsi-zh-route-pill">${escapeHtml(r)}</span>`).join('')}
+              </div>
+            `
+            : ''
+        }
+        ${
+          nextFocus
+            ? `
+              <div class="rsi-zh-next">
+                <span class="rsi-zh-next-label">下一步聚焦</span>
+                <span class="rsi-zh-next-text">${escapeHtml(nextFocus)}</span>
+              </div>
+            `
+            : ''
+        }
+      </div>
+    `
+  }
+
+  function renderCompetitionAccountBests(slug, accountBests, filters) {
+    if (!Array.isArray(accountBests) || accountBests.length === 0) return ''
+    const pillsHtml = accountBests
+      .map((item) => {
+        const isMain = item.account_role === 'main'
+        const isActive = filters.account === item.account
+        const roleShort = isMain ? '主' : '测'
+        const hasPub = item.best_public_score !== null && item.best_public_score !== undefined
+        const hasCv = item.best_cv_score !== null && item.best_cv_score !== undefined
+        const scoreText = hasPub
+          ? `LB ${formatCompactScore(item.best_public_score)}`
+          : hasCv
+            ? `CV ${formatCompactScore(item.best_cv_score)}`
+            : '—'
+        const subCnt = Number(item.submitted_count || 0)
+        const totCnt = Number(item.total_count || 0)
+        const cntText = `${subCnt}/${totCnt}`
+        const tipParts = [`${item.account} (${item.account_label || (isMain ? '主号' : '测试号')})`]
+        if (hasPub) tipParts.push(`最优 LB ${formatCompactScore(item.best_public_score)}`)
+        if (hasCv) tipParts.push(`最优 CV ${formatCompactScore(item.best_cv_score)}`)
+        tipParts.push(`已提交 ${subCnt} / 共 ${totCnt}（点击筛选该账号）`)
+
+        return `
+          <button
+            type="button"
+            class="rsi-acct-best-pill${isMain ? ' is-main' : ''}${isActive ? ' is-active' : ''}"
+            data-action="set-account"
+            data-account="${escapeHtml(item.account)}"
+            data-morph-key="comp-acct:${escapeHtml(slug)}:${escapeHtml(item.account)}"
+            title="${escapeHtml(tipParts.join(' · '))}"
+          >
+            <span class="rsi-pill-role${isMain ? ' is-main' : ''}">${roleShort}</span>
+            <span class="rsi-acct-best-name">${escapeHtml(item.account)}</span>
+            <span class="rsi-acct-best-score">${escapeHtml(scoreText)}</span>
+            <span class="rsi-acct-best-cnt">${escapeHtml(cntText)}</span>
+          </button>
+        `
+      })
+      .join('')
+
+    return `
+      <div class="rsi-acct-bests-row" data-morph-key="comp-accts:${escapeHtml(slug)}">
+        ${pillsHtml}
+      </div>
+    `
+  }
+
+  function renderCompetitionGroup(group, isExpanded, uiState, filters, nowMs, dockerCtx) {
+    const comp = group.competition
+    const slug = group.slug
+    const verdict = getVerdictMeta(group.verdict)
+    const hasLive = group.runningDockerCount > 0
+    const openDetails = uiState.openDetails || {}
+    const compLimits = uiState.compVisibleLimits || {}
+    const limit = Math.max(COMP_PAGE_STEP, Number(compLimits[slug] || COMP_PAGE_STEP))
+    const activeDockerContainer = uiState.activeDockerContainer || null
+
+    const hasOwnBest = group.bestOwnScore !== null && group.bestOwnScore !== undefined
+    const hasOpenSota = comp.open_sota_score !== null && comp.open_sota_score !== undefined
+    let scorePillHtml = ''
+    if (hasOwnBest && hasOpenSota) {
+      const ownText = formatCompactScore(group.bestOwnScore)
+      const osText = formatCompactScore(comp.open_sota_score)
+      const deltaText = formatSignedDelta(group.deltaOpenSota)
+      const scoreTip = `我方最优 ${ownText} vs OpenSOTA ${osText} (Δ ${deltaText} · ${verdict.label})`
+      scorePillHtml = `
+        <span class="rsi-comp-score-pill ${verdict.toneClass}" title="${escapeHtml(scoreTip)}">
+          <span>${escapeHtml(ownText)}</span><span class="rsi-comp-os">/${escapeHtml(osText)}</span>
+          <span class="rsi-comp-delta">${escapeHtml(deltaText)}</span>
+        </span>
+      `
+    } else if (hasOwnBest) {
+      const ownText = formatCompactScore(group.bestOwnScore)
+      scorePillHtml = `
+        <span class="rsi-comp-score-pill" title="我方最优 ${escapeHtml(ownText)}">
+          <span>${escapeHtml(ownText)}</span>
+        </span>
+      `
+    } else if (hasOpenSota) {
+      const osText = formatCompactScore(comp.open_sota_score)
+      scorePillHtml = `
+        <span class="rsi-comp-score-pill" title="OpenSOTA ${escapeHtml(osText)}">
+          <span class="rsi-comp-os">OS ${escapeHtml(osText)}</span>
+        </span>
+      `
+    }
+
+    const totalShownCount = hasActiveFilters(filters)
+      ? group.experiments.length
+      : group.allExperimentsCount
+    const countsText = hasLive
+      ? `${totalShownCount}·${Number(comp.submitted_count || 0)}提`
+      : `${totalShownCount}实验·${Number(comp.submitted_count || 0)}提`
+    const countsTip = `${group.allExperimentsCount} 条实验 · ${Number(comp.submitted_count || 0)} 条已提交${Number(comp.pending_count || 0) > 0 ? ` · ${comp.pending_count} 条计分中` : ''}`
+
+    let bodyHtml = ''
+    if (isExpanded) {
+      const dirArrow = comp.direction === 'minimize' ? '↓越小越优' : '↑越大越优'
+      const submetaParts = []
+      if (comp.metric) submetaParts.push(`${comp.metric} (${dirArrow})`)
+      if (hasOpenSota) submetaParts.push(`OS ${formatCompactScore(comp.open_sota_score)}`)
+      if (Number(comp.pending_count || 0) > 0) submetaParts.push(`${comp.pending_count} 计分中`)
+
+      const zhCardHtml = renderCompetitionZhCard(slug, comp.zh_summary)
+      const acctBestsHtml = renderCompetitionAccountBests(slug, group.accountBests, filters)
+      const compDockerHtml =
+        group.dockerContainers.length > 0
+          ? `
+            <div class="rsi-comp-docker-list" data-morph-key="comp-dockers:${escapeHtml(slug)}">
+              ${group.dockerContainers
+                .map((c) =>
+                  renderDockerCard(c, filters, activeDockerContainer, {
+                    scoped: true,
+                    morphKey: `comp-docker:${slug}:${c.container_name}`
+                  })
+                )
+                .join('')}
+            </div>
+          `
+          : ''
+
+      const visibleExps = group.experiments.slice(0, limit)
+      const remaining = Math.max(0, group.experiments.length - visibleExps.length)
+
+      const expsHtml =
+        visibleExps.length > 0
+          ? `
+            <div class="rsi-comp-exp-list" data-morph-key="comp-exps:${escapeHtml(slug)}">
+              ${visibleExps
+                .map((exp) =>
+                  renderExperimentCard(exp, Boolean(openDetails[exp.id]), nowMs, dockerCtx, {
+                    hideCompChip: true
+                  })
+                )
+                .join('')}
+            </div>
+          `
+          : `<div class="rsi-empty" data-morph-key="comp-empty:${escapeHtml(slug)}">该赛题暂无匹配实验</div>`
+
+      const moreHtml =
+        remaining > 0 || limit > COMP_PAGE_STEP
+          ? `
+            <div class="rsi-comp-more-row" data-morph-key="comp-more:${escapeHtml(slug)}">
+              ${
+                remaining > 0
+                  ? `<button type="button" class="rsi-icon-btn is-primary" data-action="comp-load-more" data-comp-slug="${escapeHtml(slug)}">展开其余 ${remaining} 条</button>`
+                  : ''
+              }
+              ${
+                limit > COMP_PAGE_STEP
+                  ? `<button type="button" class="rsi-icon-btn" data-action="comp-collapse" data-comp-slug="${escapeHtml(slug)}">收起</button>`
+                  : ''
+              }
+            </div>
+          `
+          : ''
+
+      bodyHtml = `
+        <div class="rsi-comp-body" data-morph-key="comp-body:${escapeHtml(slug)}">
+          <div class="rsi-comp-submeta">
+            <span class="rsi-comp-submeta-title">${escapeHtml(comp.title || slug)}</span>
+            ${submetaParts.length > 0 ? `<span class="rsi-comp-submeta-stats">${escapeHtml(submetaParts.join(' · '))}</span>` : ''}
+          </div>
+          ${zhCardHtml}
+          ${acctBestsHtml}
+          ${compDockerHtml}
+          ${expsHtml}
+          ${moreHtml}
+        </div>
+      `
+    }
+
+    return `
+      <section class="rsi-comp-group${isExpanded ? ' is-expanded' : ''}${hasLive ? ' is-live' : ''}" data-morph-key="comp-group:${escapeHtml(slug)}">
+        <button
+          type="button"
+          class="rsi-comp-header"
+          data-action="toggle-comp-group"
+          data-comp-slug="${escapeHtml(slug)}"
+          aria-expanded="${isExpanded ? 'true' : 'false'}"
+          title="${escapeHtml(comp.title || slug)}"
+        >
+          <div class="rsi-comp-header-left">
+            <span class="rsi-comp-chevron${isExpanded ? ' is-open' : ''}" aria-hidden="true">▸</span>
+            <span class="rsi-comp-name">${escapeHtml(comp.title || slug)}</span>
+            ${
+              hasLive
+                ? `<span class="rsi-comp-live-badge"><span class="rsi-pulse-dot" aria-hidden="true"></span>${group.runningDockerCount}在跑</span>`
+                : ''
+            }
+          </div>
+          <div class="rsi-comp-header-right">
+            ${scorePillHtml}
+            <span class="rsi-comp-counts" title="${escapeHtml(countsTip)}">${escapeHtml(countsText)}</span>
+          </div>
+        </button>
+        ${bodyHtml}
+      </section>
+    `
+  }
+
   function renderBoardHtml(snap, uiState, nowMs) {
     const now = typeof nowMs === 'number' ? nowMs : Date.now()
+    const viewMode = normalizeViewMode(uiState.viewMode)
     const filters = {
       competition: uiState.competition || 'all',
       account: uiState.account || 'all',
       status: VALID_STATUS.has(uiState.status) ? uiState.status : 'all',
-      search: String(uiState.search || '')
+      search: String(uiState.search || ''),
+      viewMode
     }
     const openDetails = uiState.openDetails || {}
+    const openCompetitions = uiState.openCompetitions || {}
     const visibleLimit = Math.max(PAGE_STEP, Number(uiState.visibleLimit || PAGE_STEP))
 
     const healthState = (snap.health && snap.health.state) || (snap.ok ? 'ok' : 'api_error')
@@ -842,7 +1434,6 @@
       </header>
     `
 
-    // No cached data & api_not_ready or error
     if (!snap.ok && !snap.stale) {
       const isNotReady = healthState === 'api_not_ready'
       const titleText = isNotReady
@@ -878,11 +1469,12 @@
         `
         : ''
 
+    const competitions = Array.isArray(snap.competitions) ? snap.competitions : []
     const dockerCtx = {
       liveDockerAvailable: Boolean(snap.liveDockerAvailable),
       liveDockerContainers: Array.isArray(snap.liveDockerContainers) ? snap.liveDockerContainers : []
     }
-    const filtered = filterExperiments(snap.experiments, filters, dockerCtx)
+    const filtered = filterExperiments(snap.experiments, filters, dockerCtx, competitions)
     const activeRunningDocker = countActiveRunningDocker(snap, filters)
     const kpi = computeKpiCounts(filtered, snap.summary, filters, activeRunningDocker)
     const filteredActive = hasActiveFilters(filters)
@@ -919,9 +1511,10 @@
       </section>
     `
 
-    const liveDockerHtml = renderLiveDockerPanel(snap, filters, uiState)
+    const liveDockerHtml = renderLiveDockerPanel(snap, filters, uiState, viewMode)
 
-    const competitions = Array.isArray(snap.competitions) ? snap.competitions : []
+    const groups = viewMode === 'grouped' ? buildCompetitionGroups(snap, filtered, filters) : []
+
     const allCompSuffix = totalRunningDocker > 0 ? ` · ${totalRunningDocker}在跑` : ''
     const compOptionsHtml = [
       `<option value="all"${filters.competition === 'all' ? ' selected' : ''}>全部赛题 (${competitions.length} 场 · ${snap.summary ? snap.summary.total : snap.experiments.length} 条${allCompSuffix})</option>`,
@@ -959,8 +1552,37 @@
       return `<button type="button" class="rsi-pill${extraCls}${active}" data-action="set-status" data-status="${s.value}" data-morph-key="st:${s.value}">${content}</button>`
     }).join('')
 
+    const matchLabel =
+      viewMode === 'grouped'
+        ? `${groups.length} 赛题 · ${filtered.length}/${snap.experiments.length}`
+        : `命中 ${filtered.length} / ${snap.experiments.length}`
+
     const filtersHtml = `
       <section class="rsi-filters" data-morph-key="filters-bar">
+        <div class="rsi-toolbar-row" data-morph-key="view-toolbar">
+          <div class="rsi-view-seg" role="tablist" aria-label="视图模式">
+            <button
+              type="button"
+              role="tab"
+              aria-selected="${viewMode === 'grouped' ? 'true' : 'false'}"
+              class="rsi-view-seg-btn${viewMode === 'grouped' ? ' is-active' : ''}"
+              data-action="set-view-mode"
+              data-view-mode="grouped"
+            >按赛题</button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected="${viewMode === 'timeline' ? 'true' : 'false'}"
+              class="rsi-view-seg-btn${viewMode === 'timeline' ? ' is-active' : ''}"
+              data-action="set-view-mode"
+              data-view-mode="timeline"
+            >时间线</button>
+          </div>
+          <div class="rsi-match-meta tabular">
+            <span>${escapeHtml(matchLabel)}</span>
+            ${filteredActive ? '<button type="button" class="rsi-reset-btn" data-action="reset-filters">重置</button>' : ''}
+          </div>
+        </div>
         <select class="rsi-select" data-filter="competition" aria-label="按赛题筛选">
           ${compOptionsHtml}
         </select>
@@ -973,46 +1595,84 @@
               class="rsi-search-input"
               data-role="search"
               value="${escapeHtml(filters.search)}"
-              placeholder="搜标题 / 方法 / run_id / 模型 / 标签…"
+              placeholder="搜中文摘要 / 标题 / 方法 / run_id / 模型…"
               aria-label="关键词搜索"
             />
             ${filters.search ? '<button type="button" class="rsi-search-clear" data-action="clear-search" title="清空关键词">×</button>' : ''}
-          </div>
-          <div class="rsi-match-meta tabular">
-            <span>命中 ${filtered.length} / ${snap.experiments.length}</span>
-            ${filteredActive ? '<button type="button" class="rsi-reset-btn" data-action="reset-filters">重置</button>' : ''}
           </div>
         </div>
       </section>
     `
 
-    const slice = filtered.slice(0, visibleLimit)
-    const remaining = Math.max(0, filtered.length - slice.length)
-    const listHtml =
-      slice.length > 0
-        ? `
-          <main class="rsi-list" data-morph-key="exp-list">
-            ${slice.map((exp) => renderExperimentCard(exp, Boolean(openDetails[exp.id]), now, dockerCtx)).join('')}
-          </main>
-        `
-        : `
-          <div class="rsi-empty" data-morph-key="empty-state">
-            <div>当前筛选条件下暂无匹配实验</div>
-            ${filteredActive ? '<button type="button" class="rsi-icon-btn is-primary" data-action="reset-filters">清空筛选条件</button>' : ''}
-          </div>
-        `
+    let contentHtml = ''
+    let moreHtml = ''
 
-    const moreHtml =
-      remaining > 0 || visibleLimit > PAGE_STEP
-        ? `
-          <div class="rsi-more-row" data-morph-key="pagination">
-            ${remaining > 0 ? `<button type="button" class="rsi-icon-btn is-primary" data-action="load-more">显示更多（剩余 ${remaining} 条）</button>` : ''}
-            ${visibleLimit > PAGE_STEP ? '<button type="button" class="rsi-icon-btn" data-action="collapse-list">收起列表</button>' : ''}
-          </div>
-        `
-        : ''
+    if (viewMode === 'grouped') {
+      contentHtml =
+        groups.length > 0
+          ? `
+            <main class="rsi-comp-groups" data-morph-key="comp-groups">
+              ${groups
+                .map((group, idx) => {
+                  const expanded = isCompetitionExpanded(
+                    group.slug,
+                    idx,
+                    groups.length,
+                    openCompetitions,
+                    filters
+                  )
+                  return renderCompetitionGroup(group, expanded, uiState, filters, now, dockerCtx)
+                })
+                .join('')}
+            </main>
+          `
+          : `
+            <div class="rsi-empty" data-morph-key="empty-state">
+              <div>当前筛选条件下暂无匹配实验</div>
+              ${filteredActive ? '<button type="button" class="rsi-icon-btn is-primary" data-action="reset-filters">清空筛选条件</button>' : ''}
+            </div>
+          `
+    } else {
+      const slice = filtered.slice(0, visibleLimit)
+      const remaining = Math.max(0, filtered.length - slice.length)
+      contentHtml =
+        slice.length > 0
+          ? `
+            <main class="rsi-list" data-morph-key="exp-list">
+              ${slice
+                .map((exp) =>
+                  renderExperimentCard(exp, Boolean(openDetails[exp.id]), now, dockerCtx, {
+                    hideCompChip: false
+                  })
+                )
+                .join('')}
+            </main>
+          `
+          : `
+            <div class="rsi-empty" data-morph-key="empty-state">
+              <div>当前筛选条件下暂无匹配实验</div>
+              ${filteredActive ? '<button type="button" class="rsi-icon-btn is-primary" data-action="reset-filters">清空筛选条件</button>' : ''}
+            </div>
+          `
 
-    const budgetInfo = snap.budget || { bytes: 0, maxBytes: 196 * 1024, truncated: false, returnedCount: snap.experiments.length, totalCount: snap.experiments.length }
+      moreHtml =
+        remaining > 0 || visibleLimit > PAGE_STEP
+          ? `
+            <div class="rsi-more-row" data-morph-key="pagination">
+              ${remaining > 0 ? `<button type="button" class="rsi-icon-btn is-primary" data-action="load-more">显示更多（剩余 ${remaining} 条）</button>` : ''}
+              ${visibleLimit > PAGE_STEP ? '<button type="button" class="rsi-icon-btn" data-action="collapse-list">收起列表</button>' : ''}
+            </div>
+          `
+          : ''
+    }
+
+    const budgetInfo = snap.budget || {
+      bytes: 0,
+      maxBytes: 196 * 1024,
+      truncated: false,
+      returnedCount: snap.experiments.length,
+      totalCount: snap.experiments.length
+    }
     const kibText = `${(Number(budgetInfo.bytes || 0) / 1024).toFixed(1)} KiB`
     const src = snap.sources || {}
     const footerHtml = `
@@ -1022,7 +1682,7 @@
       </footer>
     `
 
-    return `${headerHtml}${bannerHtml}${kpiHtml}${liveDockerHtml}${filtersHtml}${listHtml}${moreHtml}${footerHtml}`
+    return `${headerHtml}${bannerHtml}${kpiHtml}${liveDockerHtml}${filtersHtml}${contentHtml}${moreHtml}${footerHtml}`
   }
 
   // ===== Keyed DOM Morphing (focus-safe & scroll-safe) =====
@@ -1159,9 +1819,12 @@
       account: initialPrefs.account,
       status: initialPrefs.status,
       search: '',
+      viewMode: initialPrefs.viewMode,
       visibleLimit: PAGE_STEP,
       openDetails: Object.create(null),
-      dockerCollapsed: false,
+      openCompetitions: Object.create(null),
+      compVisibleLimits: Object.create(null),
+      dockerCollapsed: undefined,
       activeDockerContainer: null,
       filterSyncTimer: null,
       hasSyncedInitialFilters: false,
@@ -1173,7 +1836,8 @@
       savePrefs({
         competition: state.competition,
         account: state.account,
-        status: state.status
+        status: state.status,
+        viewMode: state.viewMode
       })
     }
 
@@ -1308,11 +1972,48 @@
         openExternalUrl(target.getAttribute('data-url'))
         return
       }
+      if (action === 'set-view-mode') {
+        const nextMode = normalizeViewMode(target.getAttribute('data-view-mode'))
+        if (state.viewMode !== nextMode) {
+          state.viewMode = nextMode
+          persistPrefs()
+          render()
+          syncFiltersToWorker(true)
+        }
+        return
+      }
+      if (action === 'toggle-comp-group') {
+        const slug = target.getAttribute('data-comp-slug')
+        if (slug) {
+          const currentlyExpanded = target.getAttribute('aria-expanded') === 'true'
+          state.openCompetitions[slug] = !currentlyExpanded
+          render()
+        }
+        return
+      }
+      if (action === 'comp-load-more') {
+        const slug = target.getAttribute('data-comp-slug')
+        if (slug) {
+          const cur = Math.max(COMP_PAGE_STEP, Number(state.compVisibleLimits[slug] || COMP_PAGE_STEP))
+          state.compVisibleLimits[slug] = cur + COMP_PAGE_STEP
+          render()
+        }
+        return
+      }
+      if (action === 'comp-collapse') {
+        const slug = target.getAttribute('data-comp-slug')
+        if (slug) {
+          state.compVisibleLimits[slug] = COMP_PAGE_STEP
+          render()
+        }
+        return
+      }
       if (action === 'set-status') {
         const nextStatus = target.getAttribute('data-status') || 'all'
         if (VALID_STATUS.has(nextStatus)) {
           state.status = state.status === nextStatus && nextStatus !== 'all' ? 'all' : nextStatus
           state.activeDockerContainer = null
+          state.openCompetitions = Object.create(null)
           state.visibleLimit = PAGE_STEP
           persistPrefs()
           render()
@@ -1321,7 +2022,11 @@
         return
       }
       if (action === 'toggle-docker-strip') {
-        state.dockerCollapsed = !state.dockerCollapsed
+        const currentCollapsed =
+          typeof state.dockerCollapsed === 'boolean'
+            ? state.dockerCollapsed
+            : state.viewMode === 'grouped'
+        state.dockerCollapsed = !currentCollapsed
         render()
         return
       }
@@ -1348,6 +2053,7 @@
           state.status = 'all'
           state.activeDockerContainer = dockerName || null
         }
+        state.openCompetitions = Object.create(null)
         state.visibleLimit = PAGE_STEP
         persistPrefs()
         render()
@@ -1367,6 +2073,7 @@
       if (action === 'clear-search') {
         state.search = ''
         state.activeDockerContainer = null
+        state.openCompetitions = Object.create(null)
         state.visibleLimit = PAGE_STEP
         render()
         syncFiltersToWorker(true)
@@ -1378,6 +2085,7 @@
         state.status = 'all'
         state.search = ''
         state.activeDockerContainer = null
+        state.openCompetitions = Object.create(null)
         state.visibleLimit = PAGE_STEP
         persistPrefs()
         render()
@@ -1409,6 +2117,7 @@
       if (el.getAttribute('data-filter') === 'competition') {
         state.competition = el.value || 'all'
         state.activeDockerContainer = null
+        state.openCompetitions = Object.create(null)
         state.visibleLimit = PAGE_STEP
         persistPrefs()
         render()
@@ -1422,6 +2131,7 @@
       if (el.getAttribute('data-role') === 'search') {
         state.search = el.value || ''
         state.activeDockerContainer = null
+        state.openCompetitions = Object.create(null)
         state.visibleLimit = PAGE_STEP
         render()
         syncFiltersToWorker(false)
@@ -1466,8 +2176,10 @@
       PREFS_STORAGE_KEY,
       DEFAULT_FILTERS,
       PAGE_STEP,
+      COMP_PAGE_STEP,
       escapeHtml,
       safeHttpUrl,
+      normalizeViewMode,
       loadPrefs,
       savePrefs,
       formatCompactScore,
@@ -1477,6 +2189,10 @@
       countActiveRunningDocker,
       filterExperiments,
       computeKpiCounts,
+      computeCompetitionAccountBests,
+      resolveCompetitionAccountBests,
+      buildCompetitionGroups,
+      isCompetitionExpanded,
       buildFilterSyncPayload,
       renderBoardHtml
     }

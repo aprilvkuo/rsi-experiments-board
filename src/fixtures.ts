@@ -504,9 +504,116 @@ export const SYNTHETIC_LIVE_SNAPSHOT: RsiBoardSnapshot = enforceSnapshotPayloadB
   experiments: normalizedLive.experiments
 })
 
+export const SYNTHETIC_ZH_API_PAYLOAD = {
+  ...SYNTHETIC_LIVE_API_PAYLOAD,
+  competitions: SYNTHETIC_LIVE_API_PAYLOAD.competitions.map((c) =>
+    c.slug === 'demo-spectral-2026'
+      ? {
+          ...c,
+          running_docker_count: 2,
+          running_docker_names: ['rsi-spectral-gpu0', 'rsi-spectral-gpu2'],
+          zh_summary: {
+            overview: '谱图多模态融合已突破 OpenSOTA，当前两路 RSI 容器持续探索硬负样本重排。',
+            key_routes: ['谱图 Transformer + GNN 融合', 'Rank 校准后处理', '对比预训练改用 bf16'],
+            next_focus: '验证二阶段 pairwise 重排器云端计分结果并合入主号集成'
+          },
+          account_bests: [
+            {
+              account: 'alice-main',
+              account_role: 'main',
+              account_label: '主号',
+              best_public_score: 0.542,
+              best_cv_score: 0.7351,
+              submitted_count: 1,
+              total_count: 2
+            },
+            {
+              account: 'bob-test',
+              account_role: 'test',
+              account_label: '测试号',
+              best_public_score: null,
+              best_cv_score: 0.741,
+              submitted_count: 1,
+              total_count: 1
+            },
+            {
+              account: 'carol-test',
+              account_role: 'test',
+              account_label: '测试号',
+              best_public_score: 0.525,
+              best_cv_score: 0.7012,
+              submitted_count: 1,
+              total_count: 1
+            }
+          ]
+        }
+      : {
+          ...c,
+          running_docker_count: 0,
+          running_docker_names: [],
+          zh_summary: {
+            overview: '表格赛题通过嵌套 OOF 目标编码叠加 GBDT 堆叠将 RMSE 压至 0.138，领先 OpenSOTA 0.004。',
+            key_routes: ['嵌套 OOF 目标编码', 'LGBM/CatBoost/XGB Ridge 堆叠'],
+            next_focus: '排查特征交互高阶项过拟合，同步测试号最优权重到主号'
+          }
+        }
+  ),
+  live_docker_containers: [
+    SYNTHETIC_LIVE_DOCKER_CONTAINERS[0],
+    {
+      ...SYNTHETIC_LIVE_DOCKER_CONTAINERS[0],
+      container_name: 'rsi-spectral-gpu2',
+      gpu_slot: 'GPU 2',
+      run_id: 'rsi-spectral-v4-rerank',
+      brain_model: 'synthetic-brain-pro-longname',
+      worker_model: 'synthetic-worker-qwen-35b-a3b',
+      current_stage: 'Stage 3: Worker',
+      current_round: 2
+    }
+  ],
+  experiments: SYNTHETIC_LIVE_API_PAYLOAD.experiments.map((e) => {
+    if (e.id === 'sub:9000101') {
+      return {
+        ...e,
+        zh_summary: {
+          headline: '纯 RSI 谱图多模态 12 模型融合突破 SOTA',
+          method: '结合谱图 Transformer、分子图神经网络与排序校准后处理，五折零泄漏提升召回。',
+          takeaway: '公榜 0.542 超越 OpenSOTA +0.011，已同步主号作为当前基准。'
+        }
+      }
+    }
+    if (e.id === 'sub:9000103') {
+      return {
+        ...e,
+        zh_summary: {
+          headline: '嵌套 OOF 目标编码 + 三路 GBDT Ridge 堆叠',
+          method: '针对稀疏类别做嵌套折外目标编码，再以 Ridge 元学习器融合三类树模型。',
+          takeaway: 'RMSE 降至 0.138（优于基准 0.004），公私榜表现一致稳定。'
+        }
+      }
+    }
+    return e
+  })
+}
+
+const normalizedZh = normalizeRsiPayload(SYNTHETIC_ZH_API_PAYLOAD)
+if (!normalizedZh.ok) {
+  throw new Error(`Invalid SYNTHETIC_ZH_API_PAYLOAD: ${normalizedZh.message}`)
+}
+
+export const SYNTHETIC_ZH_SNAPSHOT: RsiBoardSnapshot = enforceSnapshotPayloadBudget({
+  ...SYNTHETIC_SNAPSHOT,
+  competitions: normalizedZh.competitions,
+  summary: normalizedZh.summary,
+  liveDockerAvailable: normalizedZh.liveDockerAvailable,
+  runningDockerCount: normalizedZh.runningDockerCount,
+  liveDockerContainers: normalizedZh.liveDockerContainers,
+  experiments: normalizedZh.experiments
+})
+
 export function buildOversizedSyntheticSnapshot(
   count = 160,
-  opts: { withLiveDocker?: boolean } = {}
+  opts: { withLiveDocker?: boolean; withZhSummary?: boolean } = {}
 ): RsiBoardSnapshot {
   const longText = 'Detailed synthetic experiment narrative with feature ablation notes. '.repeat(25)
   const heavyWeights: Record<string, number> = {}
@@ -514,6 +621,7 @@ export function buildOversizedSyntheticSnapshot(
     heavyWeights[`synthetic_model_family_${w}`] = Number(((14 - w) / 105).toFixed(4))
   }
 
+  const withZhSummary = Boolean(opts.withZhSummary)
   const experiments: RsiExperiment[] = []
   for (let i = 0; i < count; i += 1) {
     const isPending = i === count - 1 || i === count - 2
@@ -551,6 +659,15 @@ export function buildOversizedSyntheticSnapshot(
       brain_model: i % 5 === 0 ? 'synthetic-brain-v2' : null,
       worker_model: i % 5 === 0 ? 'synthetic-worker-fast' : null,
       harness_id: i % 5 === 0 ? `harness-${i}` : null,
+      ...(withZhSummary
+        ? {
+            zh_summary: {
+              headline: `中文实验标题 #${i}`,
+              method: `通过多折特征融合与校准优化第 ${i} 轮实验。`,
+              takeaway: `验证集稳定提升，保留作为候选模型 #${i}。`
+            }
+          }
+        : {}),
       details: {
         description: longText,
         notes_excerpt: longText,
@@ -567,6 +684,7 @@ export function buildOversizedSyntheticSnapshot(
   const withLiveDocker = Boolean(opts.withLiveDocker)
   return {
     ...SYNTHETIC_SNAPSHOT,
+    competitions: withZhSummary ? SYNTHETIC_ZH_SNAPSHOT.competitions : SYNTHETIC_SNAPSHOT.competitions,
     experiments,
     liveDockerAvailable: withLiveDocker,
     runningDockerCount: withLiveDocker ? SYNTHETIC_LIVE_DOCKER_CONTAINERS.length : 0,

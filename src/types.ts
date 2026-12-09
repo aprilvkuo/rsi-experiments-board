@@ -14,6 +14,8 @@ export type ExperimentStatusFilter =
   | 'beat'
   | 'pure_rsi'
 
+export type BoardViewMode = 'grouped' | 'timeline'
+
 export type SnapshotHealthState = 'ok' | 'degraded' | 'api_not_ready' | 'api_error' | 'ssh_error'
 
 export interface PluginSettings {
@@ -69,6 +71,28 @@ export interface LiveDockerFilterContext {
   liveDockerContainers?: LiveDockerContainer[]
 }
 
+export interface CompetitionZhSummary {
+  overview?: string | null
+  key_routes?: string[] | null
+  next_focus?: string | null
+}
+
+export interface CompetitionAccountBest {
+  account: string
+  account_role?: string | null
+  account_label?: string | null
+  best_public_score?: number | null
+  best_cv_score?: number | null
+  submitted_count?: number
+  total_count?: number
+}
+
+export interface ExperimentZhSummary {
+  headline?: string | null
+  method?: string | null
+  takeaway?: string | null
+}
+
 export interface RsiCompetition {
   slug: string
   title: string
@@ -83,6 +107,8 @@ export interface RsiCompetition {
   pending_count: number
   running_docker_count?: number
   running_docker_names?: string[]
+  zh_summary?: CompetitionZhSummary | null
+  account_bests?: CompetitionAccountBest[]
 }
 
 export interface RsiSummary {
@@ -98,14 +124,14 @@ export interface RsiSummary {
 }
 
 export interface RsiExperimentDetails {
-  description: string | null
-  notes_excerpt: string | null
-  hypothesis: string | null
-  failure_reason: string | null
-  ensemble_weights: Record<string, number>
-  hardware: string | null
-  commit_id: string | null
-  synced_to_main: boolean
+  description?: string | null
+  notes_excerpt?: string | null
+  hypothesis?: string | null
+  failure_reason?: string | null
+  ensemble_weights?: Record<string, number>
+  hardware?: string | null
+  commit_id?: string | null
+  synced_to_main?: boolean
 }
 
 export interface RsiExperiment {
@@ -141,6 +167,7 @@ export interface RsiExperiment {
   brain_model: string | null
   worker_model: string | null
   harness_id: string | null
+  zh_summary?: ExperimentZhSummary | null
   details: RsiExperimentDetails
 }
 
@@ -188,6 +215,21 @@ export interface UiFilterState {
   account: string
   status: ExperimentStatusFilter
   search: string
+  viewMode: BoardViewMode
+}
+
+export interface CompetitionGroup {
+  slug: string
+  competition: RsiCompetition
+  experiments: RsiExperiment[]
+  allExperimentsCount: number
+  runningDockerCount: number
+  dockerContainers: LiveDockerContainer[]
+  accountBests: CompetitionAccountBest[]
+  latestTimestampMs: number
+  bestOwnScore: number | null
+  deltaOpenSota: number | null
+  verdict: SotaVerdict
 }
 
 export interface KpiCounts {

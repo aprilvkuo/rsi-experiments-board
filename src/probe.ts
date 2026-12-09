@@ -1,6 +1,15 @@
 import { spawn, type ChildProcess } from 'node:child_process'
-import { clampInteger, isLiveRunningExperiment, normalizeSotaVerdict } from './scoring'
+import {
+  clampInteger,
+  computeCompetitionAccountBests,
+  isLiveRunningExperiment,
+  normalizeSotaVerdict,
+  sortAccountBests
+} from './scoring'
 import type {
+  CompetitionAccountBest,
+  CompetitionZhSummary,
+  ExperimentZhSummary,
   LiveDockerContainer,
   MetricDirection,
   PluginSettings,
@@ -218,7 +227,7 @@ export function buildRemotePythonProbeScript(requestUrl: string, timeoutSec: num
     'req = urllib.request.Request(',
     '    url,',
     '    method="GET",',
-    '    headers={"Accept": "application/json", "User-Agent": "orca-rsi-experiments-board/0.1.1"},',
+    '    headers={"Accept": "application/json", "User-Agent": "orca-rsi-experiments-board/0.2.0"},',
     ')',
     '',
     'try:',
@@ -427,6 +436,65 @@ function asDirection(raw: unknown): MetricDirection {
     : 'maximize'
 }
 
+export function normalizeCompetitionZhSummary(raw: unknown): CompetitionZhSummary | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const obj = raw as Record<string, unknown>
+  const overview = asNullableString(obj.overview)
+  const keyRoutes = asStringArray(obj.key_routes)
+  const nextFocus = asNullableString(obj.next_focus)
+  if (!overview && keyRoutes.length === 0 && !nextFocus) return undefined
+  const out: CompetitionZhSummary = {}
+  if (overview) out.overview = overview
+  if (keyRoutes.length > 0) out.key_routes = keyRoutes
+  if (nextFocus) out.next_focus = nextFocus
+  return out
+}
+
+export function normalizeCompetitionAccountBests(
+  raw: unknown,
+  direction: MetricDirection
+): CompetitionAccountBest[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined
+  const seen = new Set<string>()
+  const items: CompetitionAccountBest[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const obj = item as Record<string, unknown>
+    const account = asNullableString(obj.account)
+    if (!account || seen.has(account)) continue
+    seen.add(account)
+    const role = asNullableString(obj.account_role) || 'test'
+    const label = asNullableString(obj.account_label) || (role === 'main' ? '主号' : '测试号')
+    const bestPub = asNullableNumber(obj.best_public_score)
+    const bestCv = asNullableNumber(obj.best_cv_score)
+    const entry: CompetitionAccountBest = {
+      account,
+      account_role: role,
+      account_label: label,
+      submitted_count: asNonNegInt(obj.submitted_count),
+      total_count: asNonNegInt(obj.total_count)
+    }
+    if (bestPub !== null) entry.best_public_score = bestPub
+    if (bestCv !== null) entry.best_cv_score = bestCv
+    items.push(entry)
+  }
+  return items.length > 0 ? sortAccountBests(items, direction) : undefined
+}
+
+export function normalizeExperimentZhSummary(raw: unknown): ExperimentZhSummary | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const obj = raw as Record<string, unknown>
+  const headline = asNullableString(obj.headline)
+  const method = asNullableString(obj.method)
+  const takeaway = asNullableString(obj.takeaway)
+  if (!headline && !method && !takeaway) return undefined
+  const out: ExperimentZhSummary = {}
+  if (headline) out.headline = headline
+  if (method) out.method = method
+  if (takeaway) out.takeaway = takeaway
+  return out
+}
+
 export function normalizeExperimentDetails(raw: unknown): RsiExperimentDetails {
   const obj = raw && typeof raw === 'object' && !Array.isArray(raw)
     ? (raw as Record<string, unknown>)
@@ -442,16 +510,24 @@ export function normalizeExperimentDetails(raw: unknown): RsiExperimentDetails {
     }
   }
 
-  return {
-    description: asNullableString(obj.description),
-    notes_excerpt: asNullableString(obj.notes_excerpt) || asNullableString(obj.notes),
-    hypothesis: asNullableString(obj.hypothesis),
-    failure_reason: asNullableString(obj.failure_reason),
-    ensemble_weights: asNumberRecord(obj.ensemble_weights),
-    hardware: asNullableString(obj.hardware),
-    commit_id: asNullableString(obj.commit_id),
-    synced_to_main: syncedToMain
-  }
+  const description = asNullableString(obj.description)
+  const notesExcerpt = asNullableString(obj.notes_excerpt) || asNullableString(obj.notes)
+  const hypothesis = asNullableString(obj.hypothesis)
+  const failureReason = asNullableString(obj.failure_reason)
+  const ensembleWeights = asNumberRecord(obj.ensemble_weights)
+  const hardware = asNullableString(obj.hardware)
+  const commitId = asNullableString(obj.commit_id)
+
+  const out: RsiExperimentDetails = {}
+  if (description) out.description = description
+  if (notesExcerpt) out.notes_excerpt = notesExcerpt
+  if (hypothesis) out.hypothesis = hypothesis
+  if (failureReason) out.failure_reason = failureReason
+  if (Object.keys(ensembleWeights).length > 0) out.ensemble_weights = ensembleWeights
+  if (hardware) out.hardware = hardware
+  if (commitId) out.commit_id = commitId
+  if (syncedToMain) out.synced_to_main = true
+  return out
 }
 
 export function normalizeExperiment(raw: unknown, index: number): RsiExperiment | null {
@@ -482,7 +558,9 @@ export function normalizeExperiment(raw: unknown, index: number): RsiExperiment 
     asNullableString(obj.account_label) ||
     (accountRole === 'main' ? '主号' : account ? '测试号' : '本地')
 
-  return {
+  const zhSummary = normalizeExperimentZhSummary(obj.zh_summary)
+
+  const exp: RsiExperiment = {
     id,
     timestamp: asNullableString(obj.timestamp),
     competition,
@@ -517,6 +595,12 @@ export function normalizeExperiment(raw: unknown, index: number): RsiExperiment 
     harness_id: asNullableString(obj.harness_id),
     details: normalizeExperimentDetails(obj.details)
   }
+
+  if (zhSummary) {
+    exp.zh_summary = zhSummary
+  }
+
+  return exp
 }
 
 export function normalizeRsiPayload(rawPayload: unknown): {
@@ -618,6 +702,12 @@ export function normalizeRsiPayload(rawPayload: unknown): {
         .filter((a): a is RsiAccount => a !== null)
     : []
 
+  const experiments: RsiExperiment[] = Array.isArray(obj.experiments)
+    ? obj.experiments
+        .map((item, idx) => normalizeExperiment(item, idx))
+        .filter((e): e is RsiExperiment => e !== null)
+    : []
+
   const competitions: RsiCompetition[] = Array.isArray(obj.competitions)
     ? obj.competitions
         .map((item): RsiCompetition | null => {
@@ -625,6 +715,7 @@ export function normalizeRsiPayload(rawPayload: unknown): {
           const c = item as Record<string, unknown>
           const slug = asNullableString(c.slug)
           if (!slug) return null
+          const direction = asDirection(c.direction)
           const rawDockerNames = liveDockerAvailable ? asStringArray(c.running_docker_names) : []
           const derivedNames = liveDockerAvailable ? containersByComp.get(slug) || [] : []
           const runningDockerNames = rawDockerNames.length > 0 ? rawDockerNames : derivedNames
@@ -637,11 +728,32 @@ export function normalizeRsiPayload(rawPayload: unknown): {
               ? Math.round(c.running_docker_count as number)
               : runningDockerNames.length
             : 0
-          return {
+          const zhSummary = normalizeCompetitionZhSummary(c.zh_summary)
+          const parsedAccountBests = normalizeCompetitionAccountBests(c.account_bests, direction)
+          const computedAccountBests =
+            parsedAccountBests ??
+            computeCompetitionAccountBests({ slug, direction }, experiments).map((entry) => {
+              const compact: CompetitionAccountBest = {
+                account: entry.account,
+                account_role: entry.account_role,
+                account_label: entry.account_label,
+                submitted_count: entry.submitted_count,
+                total_count: entry.total_count
+              }
+              if (entry.best_public_score !== null && entry.best_public_score !== undefined) {
+                compact.best_public_score = entry.best_public_score
+              }
+              if (entry.best_cv_score !== null && entry.best_cv_score !== undefined) {
+                compact.best_cv_score = entry.best_cv_score
+              }
+              return compact
+            })
+
+          const comp: RsiCompetition = {
             slug,
             title: asNullableString(c.title) || slug,
             metric: asNullableString(c.metric) || '',
-            direction: asDirection(c.direction),
+            direction,
             open_sota_score: asNullableNumber(c.open_sota_score),
             main_best_score: asNullableNumber(c.main_best_score),
             all_own_best_score: asNullableNumber(c.all_own_best_score),
@@ -652,14 +764,15 @@ export function normalizeRsiPayload(rawPayload: unknown): {
             running_docker_count: compRunningDockerCount,
             running_docker_names: runningDockerNames
           }
+          if (zhSummary) {
+            comp.zh_summary = zhSummary
+          }
+          if (computedAccountBests.length > 0) {
+            comp.account_bests = computedAccountBests
+          }
+          return comp
         })
         .filter((c): c is RsiCompetition => c !== null)
-    : []
-
-  const experiments: RsiExperiment[] = Array.isArray(obj.experiments)
-    ? obj.experiments
-        .map((item, idx) => normalizeExperiment(item, idx))
-        .filter((e): e is RsiExperiment => e !== null)
     : []
 
   const summary: RsiSummary = {
@@ -698,58 +811,134 @@ function truncateStr(val: string | null, maxLen: number): string | null {
   return `${val.slice(0, Math.max(1, maxLen - 1))}…`
 }
 
+function truncateOptStr(val: string | null | undefined, maxLen: number): string | undefined {
+  if (!val) return undefined
+  if (val.length <= maxLen) return val
+  return `${val.slice(0, Math.max(1, maxLen - 1))}…`
+}
+
+function compactDetails(raw: RsiExperimentDetails): RsiExperimentDetails {
+  const out: RsiExperimentDetails = {}
+  if (raw.description) out.description = raw.description
+  if (raw.notes_excerpt) out.notes_excerpt = raw.notes_excerpt
+  if (raw.hypothesis) out.hypothesis = raw.hypothesis
+  if (raw.failure_reason) out.failure_reason = raw.failure_reason
+  if (raw.ensemble_weights && Object.keys(raw.ensemble_weights).length > 0) {
+    out.ensemble_weights = raw.ensemble_weights
+  }
+  if (raw.hardware) out.hardware = raw.hardware
+  if (raw.commit_id) out.commit_id = raw.commit_id
+  if (raw.synced_to_main) out.synced_to_main = true
+  return out
+}
+
 function trimDetailsStrings(experiments: RsiExperiment[], maxLen: number): RsiExperiment[] {
   return experiments.map((exp) => ({
     ...exp,
-    details: {
+    details: compactDetails({
       ...exp.details,
-      description: truncateStr(exp.details.description, maxLen),
-      notes_excerpt: truncateStr(exp.details.notes_excerpt, maxLen),
-      hypothesis: truncateStr(exp.details.hypothesis, maxLen),
-      failure_reason: truncateStr(exp.details.failure_reason, maxLen)
-    }
+      description: truncateOptStr(exp.details.description, maxLen),
+      notes_excerpt: truncateOptStr(exp.details.notes_excerpt, maxLen),
+      hypothesis: truncateOptStr(exp.details.hypothesis, maxLen),
+      failure_reason: truncateOptStr(exp.details.failure_reason, maxLen)
+    })
   }))
 }
 
-function capEnsembleAndTags(experiments: RsiExperiment[]): RsiExperiment[] {
+function capDetailsWeightsAndTags(
+  experiments: RsiExperiment[],
+  detailMaxLen: number,
+  maxWeights: number,
+  maxTags: number,
+  methodMaxLen: number
+): RsiExperiment[] {
   return experiments.map((exp) => {
-    const entries = Object.entries(exp.details.ensemble_weights).sort(
+    const entries = Object.entries(exp.details.ensemble_weights || {}).sort(
       (a, b) => Math.abs(b[1]) - Math.abs(a[1])
     )
     const topWeights: Record<string, number> = {}
-    for (const [k, v] of entries.slice(0, 6)) {
+    for (const [k, v] of entries.slice(0, maxWeights)) {
       topWeights[k] = v
     }
     return {
       ...exp,
-      method_summary: truncateStr(exp.method_summary, 180),
-      model_families: exp.model_families.slice(0, 6),
-      optimization_tags: exp.optimization_tags.slice(0, 6),
-      details: {
+      method_summary: truncateStr(exp.method_summary, methodMaxLen),
+      model_families: exp.model_families.slice(0, maxTags),
+      optimization_tags: exp.optimization_tags.slice(0, maxTags),
+      details: compactDetails({
         ...exp.details,
+        description: truncateOptStr(exp.details.description, detailMaxLen),
+        notes_excerpt: truncateOptStr(exp.details.notes_excerpt, detailMaxLen),
+        hypothesis: truncateOptStr(exp.details.hypothesis, detailMaxLen),
+        failure_reason: truncateOptStr(exp.details.failure_reason, detailMaxLen),
         ensemble_weights: topWeights
-      }
+      })
     }
   })
 }
 
-function stripDetailsForExtremeBudget(experiments: RsiExperiment[]): RsiExperiment[] {
-  return experiments.map((exp) => ({
-    ...exp,
-    method_summary: truncateStr(exp.method_summary, 96),
-    model_families: exp.model_families.slice(0, 3),
-    optimization_tags: exp.optimization_tags.slice(0, 3),
-    details: {
-      description: null,
-      notes_excerpt: null,
-      hypothesis: null,
-      failure_reason: truncateStr(exp.details.failure_reason, 80),
-      ensemble_weights: {},
-      hardware: exp.details.hardware,
-      commit_id: exp.details.commit_id,
-      synced_to_main: exp.details.synced_to_main
+function stripVerboseDetailsKeepZh(
+  experiments: RsiExperiment[],
+  aggressive: boolean
+): RsiExperiment[] {
+  return experiments.map((exp) => {
+    const hasZhMethod = Boolean(exp.zh_summary?.method)
+    const nextMethod = aggressive
+      ? hasZhMethod
+        ? null
+        : truncateStr(exp.method_summary, 48)
+      : truncateStr(exp.method_summary, 80)
+    return {
+      ...exp,
+      method_summary: nextMethod,
+      model_families: aggressive ? [] : exp.model_families.slice(0, 2),
+      optimization_tags: aggressive ? [] : exp.optimization_tags.slice(0, 2),
+      details: compactDetails({
+        failure_reason: aggressive ? undefined : truncateOptStr(exp.details.failure_reason, 60),
+        hardware: exp.details.hardware,
+        commit_id: exp.details.commit_id,
+        synced_to_main: exp.details.synced_to_main
+      })
     }
-  }))
+  })
+}
+
+function shortenZhSummariesLastResort(
+  snapshot: RsiBoardSnapshot,
+  experiments: RsiExperiment[]
+): { competitions: RsiCompetition[]; experiments: RsiExperiment[] } {
+  const competitions = snapshot.competitions.map((comp) => {
+    if (!comp.zh_summary) return comp
+    const z = comp.zh_summary
+    const nextZh: CompetitionZhSummary = {}
+    const ov = truncateOptStr(z.overview, 120)
+    const routes = Array.isArray(z.key_routes)
+      ? z.key_routes
+          .slice(0, 3)
+          .map((r) => truncateOptStr(r, 48))
+          .filter((r): r is string => Boolean(r))
+      : []
+    const nf = truncateOptStr(z.next_focus, 72)
+    if (ov) nextZh.overview = ov
+    if (routes.length > 0) nextZh.key_routes = routes
+    if (nf) nextZh.next_focus = nf
+    return { ...comp, zh_summary: Object.keys(nextZh).length > 0 ? nextZh : undefined }
+  })
+
+  const shortenedExps = experiments.map((exp) => {
+    if (!exp.zh_summary) return exp
+    const z = exp.zh_summary
+    const nextZh: ExperimentZhSummary = {}
+    const hl = truncateOptStr(z.headline, 48)
+    const mt = truncateOptStr(z.method, 64)
+    const tk = truncateOptStr(z.takeaway, 64)
+    if (hl) nextZh.headline = hl
+    if (mt) nextZh.method = mt
+    if (tk) nextZh.takeaway = tk
+    return { ...exp, zh_summary: Object.keys(nextZh).length > 0 ? nextZh : undefined }
+  })
+
+  return { competitions, experiments: shortenedExps }
 }
 
 function isPendingRow(exp: RsiExperiment): boolean {
@@ -768,9 +957,43 @@ function sortTimestampDesc(a: RsiExperiment, b: RsiExperiment): number {
 }
 
 /**
+ * Interleave non-priority experiments round-robin across competitions (newest first
+ * per competition) so budget row-slicing preserves fresh rows for every competition.
+ */
+function orderNewestPerCompetition(rows: RsiExperiment[]): RsiExperiment[] {
+  const buckets = new Map<string, RsiExperiment[]>()
+  for (const exp of rows) {
+    const list = buckets.get(exp.competition)
+    if (list) list.push(exp)
+    else buckets.set(exp.competition, [exp])
+  }
+  const queues = Array.from(buckets.values()).map((list) => [...list].sort(sortTimestampDesc))
+  queues.sort((a, b) => sortTimestampDesc(a[0], b[0]))
+
+  const interleaved: RsiExperiment[] = []
+  let round = 0
+  let added = true
+  while (added) {
+    added = false
+    for (const q of queues) {
+      if (round < q.length) {
+        interleaved.push(q[round])
+        added = true
+      }
+    }
+    round += 1
+  }
+  return interleaved
+}
+
+/**
  * Progressively trims an RsiBoardSnapshot so its UTF-8 JSON representation stays
- * strictly under maxBytes (default 196 KiB < 200 KiB), preserving all pending
- * experiments and newest rows first.
+ * strictly under maxBytes (default 196 KiB < 200 KiB), preserving:
+ * 1. live_docker_containers, competitions[].zh_summary, competitions[].account_bests,
+ *    and experiments[].zh_summary intact first,
+ * 2. trimming verbose English details / ensemble_weights / tags next,
+ * 3. slicing experiments (preserving running/pending + newest per competition) only if still over,
+ * 4. shortening zh_summary text only as absolute last resort.
  */
 export function enforceSnapshotPayloadBudget(
   snapshot: RsiBoardSnapshot,
@@ -807,92 +1030,99 @@ export function enforceSnapshotPayloadBudget(
     return current
   }
 
-  // Step 1a: Trim long detail strings to 240 chars
-  current = finalize(
-    { ...snapshot, experiments: trimDetailsStrings(snapshot.experiments, 240) },
-    true
-  )
+  // Step 1a: Trim verbose English details to 160 chars (zh_summary & liveDockerContainers intact)
+  const step1aExps = trimDetailsStrings(snapshot.experiments, 160)
+  current = finalize({ ...snapshot, experiments: step1aExps }, true)
   if (current.budget.bytes <= maxBytes) {
     return current
   }
 
-  // Step 1b: Trim long detail strings to 120 chars
-  current = finalize(
-    { ...snapshot, experiments: trimDetailsStrings(snapshot.experiments, 120) },
-    true
-  )
+  // Step 1b: Trim verbose English details to 60 chars, cap ensemble_weights (top 4) & tags (4)
+  const step1bExps = capDetailsWeightsAndTags(step1aExps, 60, 4, 4, 140)
+  current = finalize({ ...snapshot, experiments: step1bExps }, true)
   if (current.budget.bytes <= maxBytes) {
     return current
   }
 
-  // Step 2: Cap ensemble_weights (top 6) and model_families / optimization_tags (6)
-  const cappedExperiments = capEnsembleAndTags(current.experiments)
-  current = finalize({ ...snapshot, experiments: cappedExperiments }, true)
+  // Step 1c: Strip verbose English details (description/notes/hypothesis/weights) while keeping zh_summary intact
+  const step1cExps = stripVerboseDetailsKeepZh(step1bExps, false)
+  current = finalize({ ...snapshot, experiments: step1cExps }, true)
   if (current.budget.bytes <= maxBytes) {
     return current
   }
 
-  // Step 3: Slice experiments preserving live-running & pending rows + newest rows
-  // (liveDockerContainers is preserved intact throughout all trimming steps)
-  const priorityRows: RsiExperiment[] = []
-  const otherRows: RsiExperiment[] = []
-  for (const exp of cappedExperiments) {
-    if (
-      isPendingRow(exp) ||
-      isLiveRunningExperiment(exp, snapshot.liveDockerContainers, snapshot.liveDockerAvailable)
-    ) {
-      priorityRows.push(exp)
-    } else {
-      otherRows.push(exp)
+  // Step 1d: Aggressively strip all verbose English details & tags while keeping zh_summary & all rows intact
+  const step1dExps = stripVerboseDetailsKeepZh(step1cExps, true)
+  current = finalize({ ...snapshot, experiments: step1dExps }, true)
+  if (current.budget.bytes <= maxBytes) {
+    return current
+  }
+
+  // Step 2: Slice experiments preserving running/pending + newest rows per competition (zh_summary still intact)
+  const orderWithPriority = (source: RsiExperiment[]) => {
+    const priorityRows: RsiExperiment[] = []
+    const otherRows: RsiExperiment[] = []
+    for (const exp of source) {
+      if (
+        isPendingRow(exp) ||
+        isLiveRunningExperiment(exp, snapshot.liveDockerContainers, snapshot.liveDockerAvailable)
+      ) {
+        priorityRows.push(exp)
+      } else {
+        otherRows.push(exp)
+      }
     }
+    priorityRows.sort(sortTimestampDesc)
+    const orderedOthers = orderNewestPerCompetition(otherRows)
+    return { priorityCount: priorityRows.length, ordered: [...priorityRows, ...orderedOthers] }
   }
-  priorityRows.sort(sortTimestampDesc)
-  otherRows.sort(sortTimestampDesc)
 
-  const ordered = [...priorityRows, ...otherRows]
-  const pickSlice = (source: RsiExperiment[], count: number): RsiBoardSnapshot => {
+  const pickSlice = (
+    baseSnap: RsiBoardSnapshot,
+    source: RsiExperiment[],
+    count: number
+  ): RsiBoardSnapshot => {
     const kept = source.slice(0, count)
-    // Preserve chronological order of kept items (newest first)
     kept.sort(sortTimestampDesc)
-    return finalize({ ...snapshot, experiments: kept }, true)
+    return finalize({ ...baseSnap, experiments: kept }, true)
   }
 
-  // Binary search maximum count that fits within maxBytes
-  let lo = 0
-  let hi = ordered.length
-  let best: RsiBoardSnapshot | null = null
-  while (lo <= hi) {
-    const mid = Math.floor((lo + hi) / 2)
-    const candidate = pickSlice(ordered, mid)
-    if (candidate.budget.bytes <= maxBytes) {
-      best = candidate
-      lo = mid + 1
-    } else {
-      hi = mid - 1
-    }
-  }
-
-  // If even priority rows didn't all fit, retry after stripping heavy details
-  if (!best || best.experiments.length < priorityRows.length) {
-    const stripped = stripDetailsForExtremeBudget(ordered)
-    lo = 0
-    hi = stripped.length
-    let strippedBest: RsiBoardSnapshot | null = null
+  const binarySearchSlice = (
+    baseSnap: RsiBoardSnapshot,
+    ordered: RsiExperiment[]
+  ): RsiBoardSnapshot | null => {
+    let lo = 0
+    let hi = ordered.length
+    let best: RsiBoardSnapshot | null = null
     while (lo <= hi) {
       const mid = Math.floor((lo + hi) / 2)
-      const candidate = pickSlice(stripped, mid)
+      const candidate = pickSlice(baseSnap, ordered, mid)
       if (candidate.budget.bytes <= maxBytes) {
-        strippedBest = candidate
+        best = candidate
         lo = mid + 1
       } else {
         hi = mid - 1
       }
     }
+    return best
+  }
+
+  const { priorityCount, ordered } = orderWithPriority(step1dExps)
+  let best = binarySearchSlice(snapshot, ordered)
+
+  // Step 3 (Absolute last resort): Shorten zh_summary text only if priority rows couldn't all fit
+  if (!best || best.experiments.length < priorityCount) {
+    const shortened = shortenZhSummariesLastResort(snapshot, ordered)
+    const shortenedBase: RsiBoardSnapshot = {
+      ...snapshot,
+      competitions: shortened.competitions
+    }
+    const shortenedBest = binarySearchSlice(shortenedBase, shortened.experiments)
     if (
-      strippedBest &&
-      (!best || strippedBest.experiments.length > best.experiments.length)
+      shortenedBest &&
+      (!best || shortenedBest.experiments.length > best.experiments.length)
     ) {
-      best = strippedBest
+      best = shortenedBest
     }
   }
 
