@@ -358,6 +358,10 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDeps = {}): ()
     return settings
   })
 
+  orca.panels.handle('rsi.filters', async () => {
+    return { ...activeFilters }
+  })
+
   orca.panels.handle('rsi.setFilters', async (input) => {
     activeFilters = normalizeUiFilterState(input)
     savePersistedUiFilters(activeFilters, filterCachePath)

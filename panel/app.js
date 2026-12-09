@@ -1258,13 +1258,17 @@
       `
     }
 
-    const totalShownCount = hasActiveFilters(filters)
+    const filteredActive = hasActiveFilters(filters)
+    const totalShownCount = filteredActive
       ? group.experiments.length
       : group.allExperimentsCount
+    const shownSubmittedCount = filteredActive
+      ? group.experiments.filter(isSubmittedExperiment).length
+      : Number(comp.submitted_count || 0)
     const countsText = hasLive
-      ? `${totalShownCount}·${Number(comp.submitted_count || 0)}提`
-      : `${totalShownCount}实验·${Number(comp.submitted_count || 0)}提`
-    const countsTip = `${group.allExperimentsCount} 条实验 · ${Number(comp.submitted_count || 0)} 条已提交${Number(comp.pending_count || 0) > 0 ? ` · ${comp.pending_count} 条计分中` : ''}`
+      ? `${totalShownCount}·${shownSubmittedCount}提`
+      : `${totalShownCount}实验·${shownSubmittedCount}提`
+    const countsTip = `${totalShownCount} 条实验 · ${shownSubmittedCount} 条已提交${!filteredActive && Number(comp.pending_count || 0) > 0 ? ` · ${comp.pending_count} 条计分中` : ''}`
 
     let bodyHtml = ''
     if (isExpanded) {
@@ -2168,7 +2172,38 @@
       })
     }
 
-    void fetchSnapshot(false)
+    async function hydratePersistedFilters() {
+      if (!window.orca || !window.orca.plugin || typeof window.orca.plugin.request !== 'function') {
+        return
+      }
+      try {
+        const persisted = await window.orca.plugin.request('rsi.filters', undefined, {
+          timeoutMs: 4000
+        })
+        if (persisted && typeof persisted === 'object') {
+          state.competition =
+            typeof persisted.competition === 'string' && persisted.competition
+              ? persisted.competition
+              : 'all'
+          state.account =
+            typeof persisted.account === 'string' && persisted.account
+              ? persisted.account
+              : 'all'
+          state.status = VALID_STATUS.has(persisted.status) ? persisted.status : 'all'
+          state.search = typeof persisted.search === 'string' ? persisted.search : ''
+          state.viewMode = normalizeViewMode(persisted.viewMode)
+          state.hasSyncedInitialFilters = true
+          state.lastSyncedFilterJson = JSON.stringify(buildFilterSyncPayload(state))
+          persistPrefs()
+        }
+      } catch {
+        // fallback cleanly to localStorage prefs
+      }
+    }
+
+    void hydratePersistedFilters().finally(() => {
+      void fetchSnapshot(false)
+    })
   }
 
   if (typeof module !== 'undefined' && module.exports) {

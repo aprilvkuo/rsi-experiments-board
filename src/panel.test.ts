@@ -442,6 +442,15 @@ describe('HTML panel CSP compliance, XSS safety, parity, and 420px structure', (
     assert.equal(panelApp.buildFilterSyncPayload({ viewMode: 'timeline' }).viewMode, 'timeline')
     assert.equal(panelApp.buildFilterSyncPayload({}).viewMode, 'grouped')
 
+    // Filtered competition header counts reflect matched submitted rows (never submitted > matched)
+    const beatFilteredHtml = panelApp.renderBoardHtml(
+      SYNTHETIC_ZH_SNAPSHOT,
+      { ...DEFAULT_UI_FILTERS, status: 'beat' },
+      nowMs
+    )
+    assert.match(beatFilteredHtml, /1实验·1提/)
+    assert.equal(beatFilteredHtml.includes('1实验·2提'), false)
+
     // XSS payloads in zh_summary and account_bests are escaped
     const xssZhSnap: RsiBoardSnapshot = {
       ...SYNTHETIC_ZH_SNAPSHOT,

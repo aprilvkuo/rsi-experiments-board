@@ -18,6 +18,10 @@ declare module 'orca' {
     'rsi.settings': {
       output: PluginSettings
     }
+    /** Read persisted UI filters & viewMode from worker cache. */
+    'rsi.filters': {
+      output: UiFilterState
+    }
     /** Sync active panel UI filters to the worker for live status bar calculation & persistence. */
     'rsi.setFilters': {
       input: Partial<UiFilterState> | undefined

@@ -416,10 +416,13 @@ describe('Worker lifecycle, RPC roundtrips, SWR fallback & filter persistence', 
         { host }
       )
 
-      // 1. rsi.settings RPC
+      // 1. rsi.settings & rsi.filters RPC
       const settings = await worker.request('rsi.settings')
       assert.equal(settings.sshHost, 'demo-host')
       assert.equal(settings.limit, 150)
+      const initialFilters = await worker.request('rsi.filters')
+      assert.equal(initialFilters.viewMode, 'grouped')
+      assert.equal(initialFilters.status, 'all')
 
       // 2. rsi.snapshot RPC (healthy)
       const snap1 = await worker.request('rsi.snapshot', { force: true })
