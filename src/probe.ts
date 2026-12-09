@@ -227,7 +227,7 @@ export function buildRemotePythonProbeScript(requestUrl: string, timeoutSec: num
     'req = urllib.request.Request(',
     '    url,',
     '    method="GET",',
-    '    headers={"Accept": "application/json", "User-Agent": "orca-rsi-experiments-board/0.2.0"},',
+    '    headers={"Accept": "application/json", "User-Agent": "orca-rsi-experiments-board/0.3.0"},',
     ')',
     '',
     'try:',

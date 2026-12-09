@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "rsi-experiments-board",
   "name": "RSI Experiments Board",
-  "version": "0.2.0",
-  "description": "Read-only cross-account RSI experiments sidebar board over SSH loopback API snapshots (<200 KiB), featuring competition-grouped accordion views, plain-Chinese summaries, real-time Docker running container telemetry, multi-account bests, 420px high-density cards, LB | Δ OpenSOTA | CV verdict badges, and status bar summary.",
+  "version": "0.3.0",
+  "description": "Read-only cross-account RSI experiments sidebar board over SSH loopback API snapshots (<200 KiB), featuring a 2-layer Linear-style collapsible header, 3-cell hairline KPI strip with live Docker drawer, Matte Obsidian dark theme, competition-grouped accordions, plain-Chinese summaries, aligned CV | LB | Δ OS rows, multi-account bests, and status bar summary.",
   "author": {
     "name": "aprilvkuo",
     "url": "https://github.com/aprilvkuo"

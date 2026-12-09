@@ -35,23 +35,41 @@ const panelApp = require(resolve(ROOT, 'panel/app.js')) as {
   ) => string
 }
 
-describe('HTML panel CSP compliance, XSS safety, parity, and 420px structure', () => {
-  test('panel/index.html, panel/styles.css, and panel/app.js are 100% offline & CSP compliant', () => {
+function collectMorphKeys(html: string): string[] {
+  const keys: string[] = []
+  const re = /data-morph-key="([^"]+)"/g
+  let m: RegExpExecArray | null
+  while ((m = re.exec(html)) !== null) {
+    keys.push(m[1])
+  }
+  return keys
+}
+
+describe('HTML panel CSP compliance, Matte Obsidian tokens, XSS safety, parity, and Plan A structure', () => {
+  test('panel/index.html, panel/styles.css, and panel/app.js are 100% offline, CSP compliant, zero inline styles, and Matte Obsidian themed', () => {
     const html = readFileSync(resolve(ROOT, 'panel/index.html'), 'utf8')
     const css = readFileSync(resolve(ROOT, 'panel/styles.css'), 'utf8')
     const js = readFileSync(resolve(ROOT, 'panel/app.js'), 'utf8')
 
-    // No external CDNs, Google fonts, inline scripts, or inline event handlers
+    // No external CDNs, Google fonts, inline scripts, inline styles, or inline event handlers
     assert.equal(/https?:\/\//i.test(html), false)
     assert.equal(/<script(?![^>]*src=)/i.test(html), false)
     assert.equal(/\son[a-z]+\s*=/i.test(html), false)
+    assert.equal(/\sstyle\s*=/i.test(html), false)
 
     assert.equal(/https?:\/\//i.test(css), false)
     assert.equal(/@import/i.test(css), false)
     assert.match(css, /overflow-x:\s*hidden/)
     assert.match(css, /font-variant-numeric:\s*tabular-nums/)
+    // Matte Obsidian tokens strictly scoped to html.dark
+    assert.match(css, /html\.dark\s*\{[\s\S]*--rsi-bg:\s*#0b0c0e/i)
+    assert.match(css, /--rsi-s1:\s*#121417/i)
+    assert.match(css, /--rsi-s2:\s*#181a1f/i)
+    assert.match(css, /--rsi-inset:\s*#0e1013/i)
+    assert.match(css, /"SF Mono",\s*ui-monospace/)
 
     assert.equal(/\sonclick=|\sonerror=|\sonload=/i.test(js), false)
+    assert.equal(/\sstyle="/i.test(js), false)
     assert.equal(/fonts\.googleapis|cdn\.jsdelivr|unpkg\.com/i.test(js), false)
   })
 
@@ -135,6 +153,7 @@ describe('HTML panel CSP compliance, XSS safety, parity, and 420px structure', (
       xssSnap,
       {
         ...DEFAULT_UI_FILTERS,
+        filtersOpen: true,
         openDetails: { [xssSnap.experiments[0].id]: true }
       },
       Date.parse('2026-12-09T12:01:00Z')
@@ -143,6 +162,7 @@ describe('HTML panel CSP compliance, XSS safety, parity, and 420px structure', (
     assert.equal(/<script>alert/i.test(html), false)
     assert.equal(/<img src=x/i.test(html), false)
     assert.equal(/javascript:alert/i.test(html), false)
+    assert.equal(/\sstyle="/i.test(html), false)
     assert.match(html, /&lt;script&gt;alert/)
     assert.match(html, /已同步主号/)
     assert.match(html, /OOF 就绪/)
@@ -150,9 +170,11 @@ describe('HTML panel CSP compliance, XSS safety, parity, and 420px structure', (
     assert.match(html, /OpenSOTA 衍生/)
   })
 
-  test('renders dynamic account pills, expandable drawers, degraded & api_not_ready states, and pagination', () => {
+  test('renders Plan A 2-layer header, collapsible filter drawer, 3-cell hairline KPI strip, expandable drawers, degraded/boot states, and pagination', () => {
     const nowMs = Date.parse('2026-12-09T12:01:00Z')
-    const healthyHtml = panelApp.renderBoardHtml(
+
+    // Default state: filter drawer collapsed, 3-cell KPI strip visible, zero inline styles
+    const defaultHtml = panelApp.renderBoardHtml(
       SYNTHETIC_SNAPSHOT,
       {
         ...DEFAULT_UI_FILTERS,
@@ -160,13 +182,36 @@ describe('HTML panel CSP compliance, XSS safety, parity, and 420px structure', (
       },
       nowMs
     )
-    assert.match(healthyHtml, /alice-main/)
-    assert.match(healthyHtml, /bob-test/)
-    assert.match(healthyHtml, /rsi-drawer/)
-    assert.match(healthyHtml, /spectral_tf_v4/)
-    assert.match(healthyHtml, /synthetic-brain-v2/)
-    assert.match(healthyHtml, /\+0\.011/)
-    assert.match(healthyHtml, /-0\.004/)
+    assert.match(defaultHtml, /data-action="toggle-filters"/)
+    assert.equal(defaultHtml.includes('data-morph-key="filter-drawer"'), false)
+    assert.match(defaultHtml, /data-morph-key="kpi-strip"/)
+    assert.match(defaultHtml, /实验 \/ 提交/)
+    assert.match(defaultHtml, /超 SOTA/)
+    assert.match(defaultHtml, /在跑 Docker/)
+    assert.match(defaultHtml, /rsi-drawer/)
+    assert.match(defaultHtml, /spectral_tf_v4/)
+    assert.match(defaultHtml, /synthetic-brain-v2/)
+    assert.match(defaultHtml, /同赛题账号最优对比/)
+    assert.match(defaultHtml, /\+0\.011/)
+    assert.match(defaultHtml, /-0\.004/)
+    assert.equal(/\sstyle="/i.test(defaultHtml), false)
+
+    // Expanded filter drawer surfaces dynamic account pills, competition select, status filters & search
+    const filterOpenHtml = panelApp.renderBoardHtml(
+      SYNTHETIC_SNAPSHOT,
+      {
+        ...DEFAULT_UI_FILTERS,
+        filtersOpen: true
+      },
+      nowMs
+    )
+    assert.match(filterOpenHtml, /data-morph-key="filter-drawer"/)
+    assert.match(filterOpenHtml, /alice-main/)
+    assert.match(filterOpenHtml, /bob-test/)
+    assert.match(filterOpenHtml, /data-filter="competition"/)
+    assert.match(filterOpenHtml, /data-role="search"/)
+    const filterOpenKeys = collectMorphKeys(filterOpenHtml)
+    assert.equal(new Set(filterOpenKeys).size, filterOpenKeys.length)
 
     // api_not_ready state renders friendly boot state
     const notReadySnap: RsiBoardSnapshot = {
@@ -180,7 +225,7 @@ describe('HTML panel CSP compliance, XSS safety, parity, and 420px structure', (
     assert.match(nrHtml, /尚未上线/)
     assert.match(nrHtml, /重试连接/)
 
-    // Degraded state renders banner while preserving cached experiment cards
+    // Degraded state renders banner while preserving cached experiment rows
     const degradedSnap: RsiBoardSnapshot = {
       ...SYNTHETIC_SNAPSHOT,
       ok: false,
@@ -214,7 +259,7 @@ describe('HTML panel CSP compliance, XSS safety, parity, and 420px structure', (
     assert.match(pagedGroupedHtml, /展开其余 36 条/)
   })
 
-  test('renders running/failed status badges, null-account local chip, and large integer scores cleanly', () => {
+  test('renders quiet micro-square status badges, null-account local fallback, and large integer scores cleanly', () => {
     const nowMs = Date.parse('2026-12-09T12:01:00Z')
     const edgeSnap: RsiBoardSnapshot = {
       ...SYNTHETIC_SNAPSHOT,
@@ -258,58 +303,47 @@ describe('HTML panel CSP compliance, XSS safety, parity, and 420px structure', (
       { ...DEFAULT_UI_FILTERS, openCompetitions: { 'demo-spectral-2026': true } },
       nowMs
     )
-    assert.match(html, /rsi-source-pill is-running/)
-    assert.match(html, /RSI 运行中/)
-    assert.match(html, /rsi-source-pill is-failed/)
-    assert.match(html, /RSI 失败/)
+    assert.match(html, /rsi-st is-running/)
+    assert.match(html, /在跑/)
+    assert.match(html, /rsi-st is-failed/)
+    assert.match(html, /失败/)
     assert.match(html, />124913</)
-    // Null account with unknown/其他 falls back to 本地 chip
+    // Null account with unknown/其他 falls back to 本地 label
     assert.equal(html.includes('title="其他"'), false)
     assert.match(html, /title="本地"/)
   })
 
-  test('renders live Docker strip, competition running badges, collapsed state, stale false-positive suppression, XSS escape, and unique morph keys', () => {
+  test('renders KPI Docker cell, expandable global Docker drawer, stale false-positive suppression, XSS escape, and unique morph keys', () => {
     const nowMs = Date.parse('2026-12-09T12:01:00Z')
 
-    const collectMorphKeys = (html: string): string[] => {
-      const keys: string[] = []
-      const re = /data-morph-key="([^"]+)"/g
-      let m: RegExpExecArray | null
-      while ((m = re.exec(html)) !== null) {
-        keys.push(m[1])
-      }
-      return keys
-    }
-
-    // 1. With live_docker_containers in timeline mode (expanded global strip)
-    const liveHtml = panelApp.renderBoardHtml(
+    // 1. Default collapsed Docker drawer: KPI cell shows 2 容器, global drawer hidden
+    const collapsedHtml = panelApp.renderBoardHtml(
       SYNTHETIC_LIVE_SNAPSHOT,
       { ...DEFAULT_UI_FILTERS, viewMode: 'timeline' },
       nowMs
     )
-    assert.match(liveHtml, /在跑 Docker: <span class="rsi-docker-count">2<\/span>/)
-    assert.match(liveHtml, /在跑 RSI Docker 容器/)
-    assert.match(liveHtml, /rsi-spectral-gpu0/)
-    assert.match(liveHtml, /GPU 0/)
-    assert.match(liveHtml, /R3 · train/)
-    assert.match(liveHtml, /Up 1h 24m/)
-    assert.match(liveHtml, /synthetic-brain-v2 \/ synthetic-worker-fast/)
-    assert.match(liveHtml, /1在跑/)
-    assert.match(liveHtml, /仅看在跑/)
-    assert.equal(/\bNaN\b|\bundefined\b/.test(liveHtml), false)
-    const liveKeys = collectMorphKeys(liveHtml)
-    assert.equal(new Set(liveKeys).size, liveKeys.length)
+    assert.match(collapsedHtml, /<span class="rsi-docker-count">2<\/span>/)
+    assert.match(collapsedHtml, /仅在跑/)
+    assert.equal(collapsedHtml.includes('data-morph-key="live-docker-drawer"'), false)
+    assert.equal(/\bNaN\b|\bundefined\b/.test(collapsedHtml), false)
 
-    // 2. Collapsed live Docker strip hides global rows and shows expand toggle
-    const collapsedHtml = panelApp.renderBoardHtml(
+    // 2. Expanded global Docker drawer shows container details
+    const expandedDockerHtml = panelApp.renderBoardHtml(
       SYNTHETIC_LIVE_SNAPSHOT,
-      { ...DEFAULT_UI_FILTERS, viewMode: 'timeline', dockerCollapsed: true },
+      { ...DEFAULT_UI_FILTERS, viewMode: 'timeline', dockerCollapsed: false },
       nowMs
     )
-    assert.equal(collapsedHtml.includes('rsi-docker-list'), false)
-    assert.match(collapsedHtml, /展开 2/)
+    assert.match(expandedDockerHtml, /data-morph-key="live-docker-drawer"/)
+    assert.match(expandedDockerHtml, /在跑 RSI Docker 容器 \(2\)/)
+    assert.match(expandedDockerHtml, /rsi-spectral-gpu0/)
+    assert.match(expandedDockerHtml, /GPU 0/)
+    assert.match(expandedDockerHtml, /R3 · train/)
+    assert.match(expandedDockerHtml, /Up 1h 24m/)
+    assert.match(expandedDockerHtml, /synthetic-brain-v2 \/ synthetic-worker-fast/)
+    const liveKeys = collectMorphKeys(expandedDockerHtml)
+    assert.equal(new Set(liveKeys).size, liveKeys.length)
 
-    // 3. Stale log-mtime status='running' does NOT show pulsing RSI 运行中 when liveDockerAvailable=true & empty containers
+    // 3. Stale log-mtime status='running' does NOT show running badge when liveDockerAvailable=true & empty containers
     const staleSnap: RsiBoardSnapshot = {
       ...SYNTHETIC_LIVE_SNAPSHOT,
       runningDockerCount: 0,
@@ -326,13 +360,13 @@ describe('HTML panel CSP compliance, XSS safety, parity, and 420px structure', (
       { ...DEFAULT_UI_FILTERS, viewMode: 'timeline' },
       nowMs
     )
-    assert.equal(staleHtml.includes('RSI 运行中'), false)
-    assert.match(staleHtml, /在跑 Docker: <span class="rsi-docker-count">0<\/span>/)
+    assert.equal(staleHtml.includes('rsi-st is-running'), false)
+    assert.match(staleHtml, /<span class="rsi-docker-count">0<\/span>/)
     assert.equal(staleHtml.includes('rsi-docker-list'), false)
 
-    // 4. Pre-Item-226 snapshot without live_docker_containers renders cleanly with 0 NaN/undefined/duplicate keys
+    // 4. Pre-Item-226 snapshot without live_docker_containers renders cleanly with 0 and zero NaN/undefined/duplicate keys
     const pre226Html = panelApp.renderBoardHtml(SYNTHETIC_SNAPSHOT, { ...DEFAULT_UI_FILTERS }, nowMs)
-    assert.match(pre226Html, /在跑 Docker: <span class="rsi-docker-count">0<\/span>/)
+    assert.match(pre226Html, /<span class="rsi-docker-count">0<\/span>/)
     assert.equal(pre226Html.includes('rsi-docker-list'), false)
     assert.equal(/\bNaN\b|\bundefined\b/.test(pre226Html), false)
     const preKeys = collectMorphKeys(pre226Html)
@@ -354,7 +388,7 @@ describe('HTML panel CSP compliance, XSS safety, parity, and 420px structure', (
     }
     const xssDockerHtml = panelApp.renderBoardHtml(
       xssDockerSnap,
-      { ...DEFAULT_UI_FILTERS, viewMode: 'timeline' },
+      { ...DEFAULT_UI_FILTERS, viewMode: 'timeline', dockerCollapsed: false },
       nowMs
     )
     assert.equal(/<script>alert/i.test(xssDockerHtml), false)
@@ -363,17 +397,8 @@ describe('HTML panel CSP compliance, XSS safety, parity, and 420px structure', (
     assert.match(xssDockerHtml, /&lt;script&gt;alert/)
   })
 
-  test('renders default grouped accordion view with zh_summary, account_bests capsules, scoped Docker model chips, viewMode toggle, and XSS protection', () => {
+  test('renders Plan A grouped accordion with 2-line headers, zh_summary, account_bests, scoped Docker models, CV|LB|Δ OS alignment, and XSS protection', () => {
     const nowMs = Date.parse('2026-12-09T12:01:00Z')
-    const collectMorphKeys = (html: string): string[] => {
-      const keys: string[] = []
-      const re = /data-morph-key="([^"]+)"/g
-      let m: RegExpExecArray | null
-      while ((m = re.exec(html)) !== null) {
-        keys.push(m[1])
-      }
-      return keys
-    }
 
     // Default grouped mode: #1 competition (demo-spectral-2026, 2 running dockers) auto-expanded, #2 collapsed
     const groupedHtml = panelApp.renderBoardHtml(
@@ -389,15 +414,21 @@ describe('HTML panel CSP compliance, XSS safety, parity, and 420px structure', (
     assert.match(groupedHtml, /data-morph-key="comp-group:demo-spectral-2026"/)
     assert.match(groupedHtml, /data-morph-key="comp-body:demo-spectral-2026"/)
     assert.equal(groupedHtml.includes('data-morph-key="comp-body:demo-tabular-2026"'), false)
-    // Competition Chinese progress card
-    assert.match(groupedHtml, /中文进展摘要/)
+    // Competition 2-line header: running micro-square + zh_summary + count
+    assert.match(groupedHtml, /2容器/)
+    assert.match(groupedHtml, /4 项/)
     assert.match(groupedHtml, /谱图多模态融合已突破 OpenSOTA/)
-    assert.match(groupedHtml, /下一步聚焦/)
-    // Multi-account bests capsules
+    assert.match(groupedHtml, /下一步/)
+    // Column header CV | LB | Δ OS
+    assert.match(groupedHtml, /<span>CV<\/span>/)
+    assert.match(groupedHtml, /<span>LB<\/span>/)
+    assert.match(groupedHtml, /<span>Δ OS<\/span>/)
+    // Multi-account bests capsules (both in comp body & detail drawer with distinct morph keys)
     assert.match(groupedHtml, /data-morph-key="comp-acct:demo-spectral-2026:alice-main"/)
+    assert.match(groupedHtml, /data-morph-key="drawer-acct:sub:9000101:alice-main"/)
     assert.match(groupedHtml, /LB 0\.542/)
     assert.match(groupedHtml, /CV 0\.741/)
-    // Scoped Docker card shows non-truncated Brain & Worker model chips
+    // Scoped Docker row shows non-truncated Brain & Worker models
     assert.match(groupedHtml, /Brain: synthetic-brain-pro-longname/)
     assert.match(groupedHtml, /Worker: synthetic-worker-qwen-35b-a3b/)
     // Experiment zh_summary front + original English title inside drawer
@@ -406,24 +437,32 @@ describe('HTML panel CSP compliance, XSS safety, parity, and 420px structure', (
     assert.match(groupedHtml, /原始标题/)
     assert.match(groupedHtml, /Pure RSI Spectral V4 Multi-Modal Blend/)
     assert.equal(/\bNaN\b|\bundefined\b/.test(groupedHtml), false)
+    const groupedKeys = collectMorphKeys(groupedHtml)
+    assert.equal(new Set(groupedKeys).size, groupedKeys.length)
 
-    // Even when global Docker strip is ALSO expanded alongside grouped view, every morph key remains strictly unique
-    const bothOpenHtml = panelApp.renderBoardHtml(
+    // Even when global Docker drawer AND filter drawer are ALSO expanded alongside grouped view, every morph key remains strictly unique
+    const allOpenHtml = panelApp.renderBoardHtml(
       SYNTHETIC_ZH_SNAPSHOT,
-      { ...DEFAULT_UI_FILTERS, dockerCollapsed: false },
+      {
+        ...DEFAULT_UI_FILTERS,
+        filtersOpen: true,
+        dockerCollapsed: false,
+        openDetails: { 'sub:9000101': true }
+      },
       nowMs
     )
-    const bothKeys = collectMorphKeys(bothOpenHtml)
-    assert.equal(new Set(bothKeys).size, bothKeys.length)
+    const allKeys = collectMorphKeys(allOpenHtml)
+    assert.equal(new Set(allKeys).size, allKeys.length)
 
-    // Timeline mode also surfaces zh_summary cleanly
+    // Timeline mode also uses 2-line Linear rows and surfaces zh_summary & drawer account_bests cleanly
     const timelineHtml = panelApp.renderBoardHtml(
       SYNTHETIC_ZH_SNAPSHOT,
-      { ...DEFAULT_UI_FILTERS, viewMode: 'timeline' },
+      { ...DEFAULT_UI_FILTERS, viewMode: 'timeline', openDetails: { 'sub:9000101': true } },
       nowMs
     )
     assert.match(timelineHtml, /纯 RSI 谱图多模态 12 模型融合突破 SOTA/)
     assert.match(timelineHtml, /嵌套 OOF 目标编码 \+ 三路 GBDT Ridge 堆叠/)
+    assert.match(timelineHtml, /同赛题账号最优对比/)
     assert.equal(/\bNaN\b|\bundefined\b/.test(timelineHtml), false)
     const timelineKeys = collectMorphKeys(timelineHtml)
     assert.equal(new Set(timelineKeys).size, timelineKeys.length)
@@ -442,14 +481,15 @@ describe('HTML panel CSP compliance, XSS safety, parity, and 420px structure', (
     assert.equal(panelApp.buildFilterSyncPayload({ viewMode: 'timeline' }).viewMode, 'timeline')
     assert.equal(panelApp.buildFilterSyncPayload({}).viewMode, 'grouped')
 
-    // Filtered competition header counts reflect matched submitted rows (never submitted > matched)
+    // Filtered competition header counts reflect matched rows cleanly
     const beatFilteredHtml = panelApp.renderBoardHtml(
       SYNTHETIC_ZH_SNAPSHOT,
       { ...DEFAULT_UI_FILTERS, status: 'beat' },
       nowMs
     )
-    assert.match(beatFilteredHtml, /1实验·1提/)
-    assert.equal(beatFilteredHtml.includes('1实验·2提'), false)
+    assert.match(beatFilteredHtml, /1 项/)
+    assert.match(beatFilteredHtml, /1 条实验 · 1 条已提交/)
+    assert.equal(beatFilteredHtml.includes('1 条实验 · 2 条已提交'), false)
 
     // XSS payloads in zh_summary and account_bests are escaped
     const xssZhSnap: RsiBoardSnapshot = {
