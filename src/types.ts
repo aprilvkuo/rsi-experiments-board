@@ -6,7 +6,13 @@ export type MetricDirection = 'maximize' | 'minimize'
 
 export type SotaVerdict = 'beat' | 'tied' | 'behind' | 'pending' | 'local_only'
 
-export type ExperimentStatusFilter = 'all' | 'submitted' | 'pending' | 'beat' | 'pure_rsi'
+export type ExperimentStatusFilter =
+  | 'all'
+  | 'running'
+  | 'submitted'
+  | 'pending'
+  | 'beat'
+  | 'pure_rsi'
 
 export type SnapshotHealthState = 'ok' | 'degraded' | 'api_not_ready' | 'api_error' | 'ssh_error'
 
@@ -42,6 +48,27 @@ export interface RsiAccount {
   count: number
 }
 
+export interface LiveDockerContainer {
+  container_name: string
+  image: string | null
+  status_text: string | null
+  uptime: string | null
+  competition: string | null
+  competition_title: string | null
+  run_id: string | null
+  gpu_slot: string | null
+  brain_model: string | null
+  worker_model: string | null
+  harness_id: string | null
+  current_stage: string | null
+  current_round: number | string | null
+}
+
+export interface LiveDockerFilterContext {
+  liveDockerAvailable?: boolean
+  liveDockerContainers?: LiveDockerContainer[]
+}
+
 export interface RsiCompetition {
   slug: string
   title: string
@@ -54,6 +81,8 @@ export interface RsiCompetition {
   count: number
   submitted_count: number
   pending_count: number
+  running_docker_count?: number
+  running_docker_names?: string[]
 }
 
 export interface RsiSummary {
@@ -63,6 +92,7 @@ export interface RsiSummary {
   local_only: number
   beats_opensota: number
   pure_rsi_runs: number
+  running_docker_count?: number
   by_account: Record<string, number>
   by_source: Record<string, number>
 }
@@ -146,6 +176,9 @@ export interface RsiBoardSnapshot {
   accounts: RsiAccount[]
   competitions: RsiCompetition[]
   summary: RsiSummary
+  liveDockerAvailable: boolean
+  runningDockerCount: number
+  liveDockerContainers: LiveDockerContainer[]
   experiments: RsiExperiment[]
   budget: RsiPayloadBudget
 }
@@ -163,6 +196,7 @@ export interface KpiCounts {
   pending: number
   beatsOpensota: number
   pureRsiRuns: number
+  runningDocker: number
 }
 
 export interface VerdictDisplayMeta {

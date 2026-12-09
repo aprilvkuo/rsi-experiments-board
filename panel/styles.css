@@ -377,6 +377,249 @@ html, body {
   max-width: 100%;
 }
 
+/* Live Docker Telemetry Strip (420px safe) */
+.rsi-docker-panel {
+  border: 1px solid var(--rsi-border);
+  border-radius: 9px;
+  background: var(--rsi-surface);
+  box-shadow: var(--rsi-shadow);
+  overflow: hidden;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.rsi-docker-panel.is-live {
+  border-color: var(--rsi-beat-bd);
+  background: linear-gradient(180deg, var(--rsi-beat-bg) 0%, var(--rsi-surface) 36px);
+}
+
+.rsi-docker-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  min-width: 0;
+}
+
+.rsi-docker-bar-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.rsi-docker-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--rsi-local);
+  opacity: 0.5;
+}
+
+.rsi-docker-dot.is-live {
+  background: var(--rsi-beat);
+  opacity: 1;
+  box-shadow: 0 0 0 3px var(--rsi-beat-bg);
+  animation: rsi-pulse 1.4s ease-in-out infinite;
+}
+
+.rsi-docker-label {
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--rsi-muted-fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rsi-docker-panel.is-live .rsi-docker-label {
+  color: var(--rsi-beat-fg);
+}
+
+.rsi-docker-count {
+  font-weight: 750;
+  font-variant-numeric: tabular-nums;
+}
+
+.rsi-docker-bar-right {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.rsi-docker-hint {
+  font-size: 10px;
+  color: var(--rsi-muted-fg);
+  white-space: nowrap;
+}
+
+.rsi-docker-mini-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--rsi-border);
+  background: var(--rsi-surface);
+  color: var(--rsi-fg);
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.rsi-docker-mini-btn:hover {
+  background: var(--rsi-surface-2);
+  border-color: var(--rsi-border-strong);
+}
+
+.rsi-docker-mini-btn.is-active {
+  border-color: var(--rsi-beat-bd);
+  background: var(--rsi-beat-bg);
+  color: var(--rsi-beat-fg);
+}
+
+.rsi-docker-list {
+  border-top: 1px solid var(--rsi-border);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  background: var(--rsi-surface);
+}
+
+.rsi-docker-row {
+  appearance: none;
+  width: 100%;
+  text-align: left;
+  font-family: inherit;
+  cursor: pointer;
+  padding: 6px 7px;
+  border-radius: 7px;
+  border: 1px solid var(--rsi-border);
+  background: var(--rsi-surface-2);
+  color: var(--rsi-fg);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.rsi-docker-row:hover {
+  border-color: var(--rsi-beat-bd);
+  background: var(--rsi-surface-3);
+}
+
+.rsi-docker-row.is-active {
+  border-color: var(--rsi-primary-bd);
+  background: var(--rsi-primary-soft);
+  box-shadow: inset 2.5px 0 0 var(--rsi-primary);
+}
+
+.rsi-docker-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.rsi-docker-name-wrap {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+
+.rsi-docker-row .rsi-pulse-dot {
+  color: var(--rsi-beat-fg);
+  flex-shrink: 0;
+}
+
+.rsi-docker-name {
+  font-size: 11px;
+  font-weight: 650;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  color: var(--rsi-fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.rsi-docker-gpu {
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid var(--rsi-sub-bd);
+  background: var(--rsi-sub-bg);
+  color: var(--rsi-sub-fg);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.rsi-docker-uptime {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--rsi-beat-fg);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.rsi-docker-row-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+  font-size: 10px;
+  color: var(--rsi-muted-fg);
+}
+
+.rsi-docker-comp {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--rsi-fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 165px;
+}
+
+.rsi-docker-stage {
+  font-size: 9.5px;
+  font-weight: 650;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid var(--rsi-pure-bd);
+  background: var(--rsi-pure-bg);
+  color: var(--rsi-pure-fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 115px;
+}
+
+.rsi-docker-models {
+  font-size: 9.5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  color: var(--rsi-muted-fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 155px;
+}
+
 /* Filter bar */
 .rsi-filters {
   display: flex;
@@ -446,6 +689,19 @@ html, body {
 
 .rsi-pill.is-main {
   border-color: var(--rsi-primary-bd);
+}
+
+.rsi-pill.is-live-running {
+  border-color: var(--rsi-beat-bd);
+  background: var(--rsi-beat-bg);
+  color: var(--rsi-beat-fg);
+}
+
+.rsi-pill.is-live-running.is-active {
+  border-color: var(--rsi-beat);
+  background: var(--rsi-beat-bg);
+  color: var(--rsi-beat-fg);
+  font-weight: 700;
 }
 
 .rsi-pill-role {

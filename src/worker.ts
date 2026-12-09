@@ -396,7 +396,9 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDeps = {}): ()
   orca.commands.register(REFRESH_COMMAND_ID, async () => {
     const snap = await collect(true)
     if (snap.ok) {
-      return `Refreshed ${snap.summary.total} RSI experiments (${snap.summary.beats_opensota} beat OpenSOTA) via ${snap.connectedVia || 'ssh'}.`
+      const dockerPart =
+        snap.runningDockerCount > 0 ? `${snap.runningDockerCount} running Docker, ` : ''
+      return `Refreshed ${snap.summary.total} RSI experiments (${dockerPart}${snap.summary.beats_opensota} beat OpenSOTA) via ${snap.connectedVia || 'ssh'}.`
     }
     return `RSI refresh failed: ${snap.error || snap.health.message || 'unknown error'}`
   })

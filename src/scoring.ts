@@ -1,6 +1,8 @@
 import type {
   ExperimentStatusFilter,
   KpiCounts,
+  LiveDockerContainer,
+  LiveDockerFilterContext,
   RsiBoardSnapshot,
   RsiExperiment,
   RsiSummary,
@@ -20,6 +22,7 @@ export const DEFAULT_UI_FILTERS: UiFilterState = {
 
 const VALID_STATUS_FILTERS = new Set<ExperimentStatusFilter>([
   'all',
+  'running',
   'submitted',
   'pending',
   'beat',
@@ -152,6 +155,93 @@ export function isSubmittedExperiment(exp: RsiExperiment): boolean {
   return exp.sota_verdict === 'beat' || exp.sota_verdict === 'tied' || exp.sota_verdict === 'behind'
 }
 
+export function isLiveRunningExperiment(
+  exp: RsiExperiment,
+  liveDockerContainers?: LiveDockerContainer[],
+  liveDockerAvailable = false
+): boolean {
+  if (liveDockerAvailable) {
+    if (!Array.isArray(liveDockerContainers) || liveDockerContainers.length === 0) {
+      return false
+    }
+    for (const container of liveDockerContainers) {
+      if (container.run_id) {
+        if (exp.run_id && exp.run_id === container.run_id) {
+          return true
+        }
+      } else if (container.competition && exp.competition === container.competition) {
+        return true
+      }
+    }
+    return false
+  }
+  return exp.status.toLowerCase() === 'running'
+}
+
+export function matchesDockerContainerSearch(
+  container: LiveDockerContainer,
+  query: string
+): boolean {
+  const trimmed = query.trim().toLowerCase()
+  if (!trimmed) return true
+  const tokens = trimmed.split(/\s+/).filter(Boolean)
+  if (tokens.length === 0) return true
+
+  const haystack = [
+    container.container_name,
+    container.image,
+    container.status_text,
+    container.uptime,
+    container.competition,
+    container.competition_title,
+    container.run_id,
+    container.gpu_slot,
+    container.brain_model,
+    container.worker_model,
+    container.harness_id,
+    container.current_stage,
+    container.current_round !== null && container.current_round !== undefined
+      ? String(container.current_round)
+      : null
+  ]
+    .filter((v): v is string => typeof v === 'string' && v.length > 0)
+    .join(' ')
+    .toLowerCase()
+
+  return tokens.every((tok) => haystack.includes(tok))
+}
+
+export function countActiveRunningDocker(
+  snapshot: RsiBoardSnapshot | null,
+  filters: UiFilterState = DEFAULT_UI_FILTERS
+): number {
+  if (!snapshot || !snapshot.liveDockerAvailable) return 0
+  if (!hasActiveFilters(filters)) {
+    return snapshot.runningDockerCount
+  }
+
+  const containers = Array.isArray(snapshot.liveDockerContainers)
+    ? snapshot.liveDockerContainers
+    : []
+  if (containers.length > 0) {
+    return containers.filter((container) => {
+      if (filters.competition !== 'all' && container.competition !== filters.competition) {
+        return false
+      }
+      if (filters.search && !matchesDockerContainerSearch(container, filters.search)) {
+        return false
+      }
+      return true
+    }).length
+  }
+
+  if (filters.competition !== 'all') {
+    const comp = snapshot.competitions.find((c) => c.slug === filters.competition)
+    return typeof comp?.running_docker_count === 'number' ? comp.running_docker_count : 0
+  }
+  return snapshot.runningDockerCount
+}
+
 export function matchesExperimentSearch(exp: RsiExperiment, query: string): boolean {
   const trimmed = query.trim().toLowerCase()
   if (!trimmed) return true
@@ -184,13 +274,23 @@ export function matchesExperimentSearch(exp: RsiExperiment, query: string): bool
 
 export function filterExperiments(
   experiments: RsiExperiment[],
-  filters: UiFilterState
+  filters: UiFilterState,
+  dockerCtx?: LiveDockerFilterContext
 ): RsiExperiment[] {
+  const liveAvailable = Boolean(dockerCtx?.liveDockerAvailable)
+  const liveContainers = dockerCtx?.liveDockerContainers
+
   return experiments.filter((exp) => {
     if (filters.competition !== 'all' && exp.competition !== filters.competition) {
       return false
     }
     if (filters.account !== 'all' && (exp.account || '') !== filters.account) {
+      return false
+    }
+    if (
+      filters.status === 'running' &&
+      !isLiveRunningExperiment(exp, liveContainers, liveAvailable)
+    ) {
       return false
     }
     if (filters.status === 'submitted' && !isSubmittedExperiment(exp)) {
@@ -215,7 +315,8 @@ export function filterExperiments(
 export function computeKpiCounts(
   experiments: RsiExperiment[],
   summary: RsiSummary,
-  filters: UiFilterState
+  filters: UiFilterState,
+  runningDockerCount?: number
 ): KpiCounts {
   if (!hasActiveFilters(filters)) {
     return {
@@ -223,7 +324,13 @@ export function computeKpiCounts(
       submitted: summary.submitted,
       pending: summary.pending,
       beatsOpensota: summary.beats_opensota,
-      pureRsiRuns: summary.pure_rsi_runs
+      pureRsiRuns: summary.pure_rsi_runs,
+      runningDocker:
+        typeof runningDockerCount === 'number'
+          ? runningDockerCount
+          : typeof summary.running_docker_count === 'number'
+            ? summary.running_docker_count
+            : 0
     }
   }
 
@@ -252,7 +359,8 @@ export function computeKpiCounts(
     submitted,
     pending,
     beatsOpensota,
-    pureRsiRuns
+    pureRsiRuns,
+    runningDocker: typeof runningDockerCount === 'number' ? runningDockerCount : 0
   }
 }
 
@@ -355,16 +463,20 @@ export function buildStatusBarSummary(
   }
 
   const filteredActive = hasActiveFilters(filters)
+  const dockerCtx: LiveDockerFilterContext = {
+    liveDockerAvailable: snapshot.liveDockerAvailable,
+    liveDockerContainers: snapshot.liveDockerContainers
+  }
   const filteredRows = filteredActive
-    ? filterExperiments(snapshot.experiments, filters)
+    ? filterExperiments(snapshot.experiments, filters, dockerCtx)
     : snapshot.experiments
-  const counts = computeKpiCounts(filteredRows, snapshot.summary, filters)
+  const activeRunningDocker = countActiveRunningDocker(snapshot, filters)
+  const counts = computeKpiCounts(filteredRows, snapshot.summary, filters, activeRunningDocker)
 
-  const parts = [
-    `RSI ${counts.total}`,
-    `${counts.submitted}提`,
-    `${counts.beatsOpensota}超SOTA`
-  ]
+  const parts =
+    counts.runningDocker > 0
+      ? [`RSI ${counts.total}`, `${counts.runningDocker}在跑`, `${counts.beatsOpensota}超SOTA`]
+      : [`RSI ${counts.total}`, `${counts.submitted}提`, `${counts.beatsOpensota}超SOTA`]
   if (counts.pending > 0) {
     parts.push(`${counts.pending}计分`)
   }
@@ -378,8 +490,16 @@ export function buildStatusBarSummary(
 
   const tooltipLines = [
     `RSI 实验看板${filteredActive ? '（已按当前筛选统计）' : ''}`,
-    `总实验 ${counts.total} · 已提交 ${counts.submitted} · 计分中 ${counts.pending} · 超 OpenSOTA ${counts.beatsOpensota} · 纯 RSI ${counts.pureRsiRuns}`
+    `总实验 ${counts.total} · 在跑 Docker ${counts.runningDocker} · 已提交 ${counts.submitted} · 计分中 ${counts.pending} · 超 OpenSOTA ${counts.beatsOpensota} · 纯 RSI ${counts.pureRsiRuns}`
   ]
+  if (snapshot.liveDockerAvailable && snapshot.liveDockerContainers.length > 0) {
+    const names = snapshot.liveDockerContainers
+      .slice(0, 4)
+      .map((c) => c.container_name)
+      .join(', ')
+    const suffix = snapshot.liveDockerContainers.length > 4 ? ' …' : ''
+    tooltipLines.push(`在跑容器：${names}${suffix}`)
+  }
   if (snapshot.connectedVia) {
     tooltipLines.push(`连接路由：${snapshot.connectedVia}`)
   }
@@ -390,7 +510,13 @@ export function buildStatusBarSummary(
   return {
     visible: true,
     text,
-    tone: isDegraded ? 'warning' : counts.beatsOpensota > 0 ? 'accent' : 'neutral',
+    tone: isDegraded
+      ? 'warning'
+      : counts.runningDocker > 0
+        ? 'success'
+        : counts.beatsOpensota > 0
+          ? 'accent'
+          : 'neutral',
     tooltip: tooltipLines.join('\n')
   }
 }

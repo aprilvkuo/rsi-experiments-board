@@ -3,7 +3,7 @@ import { createRequire } from 'node:module'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assert, describe, test } from 'orca/testing'
-import { SYNTHETIC_SNAPSHOT } from './fixtures'
+import { SYNTHETIC_LIVE_SNAPSHOT, SYNTHETIC_SNAPSHOT } from './fixtures'
 import { DEFAULT_UI_FILTERS, filterExperiments, getVerdictMeta } from './scoring'
 import type { RsiBoardSnapshot, SotaVerdict } from './types'
 
@@ -55,6 +55,7 @@ describe('HTML panel CSP compliance, XSS safety, parity, and 420px structure', (
       DEFAULT_UI_FILTERS,
       { ...DEFAULT_UI_FILTERS, competition: 'demo-tabular-2026' },
       { ...DEFAULT_UI_FILTERS, account: 'alice-main' },
+      { ...DEFAULT_UI_FILTERS, status: 'running' as const },
       { ...DEFAULT_UI_FILTERS, status: 'beat' as const },
       { ...DEFAULT_UI_FILTERS, status: 'pending' as const },
       { ...DEFAULT_UI_FILTERS, status: 'pure_rsi' as const },
@@ -64,6 +65,14 @@ describe('HTML panel CSP compliance, XSS safety, parity, and 420px structure', (
       assert.deepEqual(
         panelApp.filterExperiments(SYNTHETIC_SNAPSHOT.experiments, f).map((e) => e.id),
         filterExperiments(SYNTHETIC_SNAPSHOT.experiments, f).map((e) => e.id)
+      )
+      const liveCtx = {
+        liveDockerAvailable: SYNTHETIC_LIVE_SNAPSHOT.liveDockerAvailable,
+        liveDockerContainers: SYNTHETIC_LIVE_SNAPSHOT.liveDockerContainers
+      }
+      assert.deepEqual(
+        panelApp.filterExperiments(SYNTHETIC_LIVE_SNAPSHOT.experiments, f, liveCtx).map((e) => e.id),
+        filterExperiments(SYNTHETIC_LIVE_SNAPSHOT.experiments, f, liveCtx).map((e) => e.id)
       )
     }
   })
@@ -213,5 +222,92 @@ describe('HTML panel CSP compliance, XSS safety, parity, and 420px structure', (
     // Null account with unknown/其他 falls back to 本地 chip
     assert.equal(html.includes('title="其他"'), false)
     assert.match(html, /title="本地"/)
+  })
+
+  test('renders live Docker strip, competition running badges, collapsed state, stale false-positive suppression, XSS escape, and unique morph keys', () => {
+    const nowMs = Date.parse('2026-12-09T12:01:00Z')
+
+    const collectMorphKeys = (html: string): string[] => {
+      const keys: string[] = []
+      const re = /data-morph-key="([^"]+)"/g
+      let m: RegExpExecArray | null
+      while ((m = re.exec(html)) !== null) {
+        keys.push(m[1])
+      }
+      return keys
+    }
+
+    // 1. With live_docker_containers
+    const liveHtml = panelApp.renderBoardHtml(
+      SYNTHETIC_LIVE_SNAPSHOT,
+      { ...DEFAULT_UI_FILTERS },
+      nowMs
+    )
+    assert.match(liveHtml, /在跑 Docker: <span class="rsi-docker-count">2<\/span>/)
+    assert.match(liveHtml, /在跑 RSI Docker 容器/)
+    assert.match(liveHtml, /rsi-spectral-gpu0/)
+    assert.match(liveHtml, /GPU 0/)
+    assert.match(liveHtml, /R3 · train/)
+    assert.match(liveHtml, /Up 1h 24m/)
+    assert.match(liveHtml, /synthetic-brain-v2 \/ synthetic-worker-fast/)
+    assert.match(liveHtml, /1在跑/)
+    assert.match(liveHtml, /仅看在跑/)
+    assert.equal(/\bNaN\b|\bundefined\b/.test(liveHtml), false)
+    const liveKeys = collectMorphKeys(liveHtml)
+    assert.equal(new Set(liveKeys).size, liveKeys.length)
+
+    // 2. Collapsed live Docker strip hides rows and shows expand toggle
+    const collapsedHtml = panelApp.renderBoardHtml(
+      SYNTHETIC_LIVE_SNAPSHOT,
+      { ...DEFAULT_UI_FILTERS, dockerCollapsed: true },
+      nowMs
+    )
+    assert.equal(collapsedHtml.includes('rsi-docker-list'), false)
+    assert.match(collapsedHtml, /展开 2/)
+
+    // 3. Stale log-mtime status='running' does NOT show pulsing RSI 运行中 when liveDockerAvailable=true & empty containers
+    const staleSnap: RsiBoardSnapshot = {
+      ...SYNTHETIC_LIVE_SNAPSHOT,
+      runningDockerCount: 0,
+      liveDockerContainers: [],
+      experiments: [
+        {
+          ...SYNTHETIC_LIVE_SNAPSHOT.experiments[5],
+          status: 'running'
+        }
+      ]
+    }
+    const staleHtml = panelApp.renderBoardHtml(staleSnap, { ...DEFAULT_UI_FILTERS }, nowMs)
+    assert.equal(staleHtml.includes('RSI 运行中'), false)
+    assert.match(staleHtml, /在跑 Docker: <span class="rsi-docker-count">0<\/span>/)
+    assert.equal(staleHtml.includes('rsi-docker-list'), false)
+
+    // 4. Pre-Item-226 snapshot without live_docker_containers renders cleanly with 0 NaN/undefined/duplicate keys
+    const pre226Html = panelApp.renderBoardHtml(SYNTHETIC_SNAPSHOT, { ...DEFAULT_UI_FILTERS }, nowMs)
+    assert.match(pre226Html, /在跑 Docker: <span class="rsi-docker-count">0<\/span>/)
+    assert.equal(pre226Html.includes('rsi-docker-list'), false)
+    assert.equal(/\bNaN\b|\bundefined\b/.test(pre226Html), false)
+    const preKeys = collectMorphKeys(pre226Html)
+    assert.equal(new Set(preKeys).size, preKeys.length)
+
+    // 5. XSS payloads in live_docker_containers are strictly escaped
+    const xssDockerSnap: RsiBoardSnapshot = {
+      ...SYNTHETIC_LIVE_SNAPSHOT,
+      liveDockerContainers: [
+        {
+          ...SYNTHETIC_LIVE_SNAPSHOT.liveDockerContainers[0],
+          container_name: '<script>alert("docker")</script>',
+          competition_title: '"><img src=x onerror=alert(9)>',
+          gpu_slot: '<b>GPU</b>',
+          current_stage: '<svg onload=alert(3)>',
+          brain_model: '<script>x</script>'
+        }
+      ]
+    }
+    const xssDockerHtml = panelApp.renderBoardHtml(xssDockerSnap, { ...DEFAULT_UI_FILTERS }, nowMs)
+    assert.equal(/<script>alert/i.test(xssDockerHtml), false)
+    assert.equal(/<img src=x/i.test(xssDockerHtml), false)
+    assert.equal(/<svg onload=/i.test(xssDockerHtml), false)
+    assert.match(xssDockerHtml, /&lt;script&gt;alert/)
   })
 })

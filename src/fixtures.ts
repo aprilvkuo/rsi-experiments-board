@@ -1,5 +1,5 @@
-import { enforceSnapshotPayloadBudget, MAX_SNAPSHOT_BYTES } from './probe'
-import type { RsiBoardSnapshot, RsiExperiment } from './types'
+import { enforceSnapshotPayloadBudget, MAX_SNAPSHOT_BYTES, normalizeRsiPayload } from './probe'
+import type { LiveDockerContainer, RsiBoardSnapshot, RsiExperiment } from './types'
 
 export const SYNTHETIC_API_PAYLOAD = {
   schema_version: 1,
@@ -404,7 +404,13 @@ export const SYNTHETIC_SNAPSHOT: RsiBoardSnapshot = enforceSnapshotPayloadBudget
     ...c,
     direction: c.direction as 'maximize' | 'minimize'
   })),
-  summary: SYNTHETIC_API_PAYLOAD.summary,
+  summary: {
+    ...SYNTHETIC_API_PAYLOAD.summary,
+    running_docker_count: 0
+  },
+  liveDockerAvailable: false,
+  runningDockerCount: 0,
+  liveDockerContainers: [],
   experiments: SYNTHETIC_API_PAYLOAD.experiments.map((e) => ({
     ...e,
     direction: e.direction as 'maximize' | 'minimize',
@@ -436,7 +442,72 @@ export const SYNTHETIC_SNAPSHOT: RsiBoardSnapshot = enforceSnapshotPayloadBudget
   }
 })
 
-export function buildOversizedSyntheticSnapshot(count = 160): RsiBoardSnapshot {
+export const SYNTHETIC_LIVE_DOCKER_CONTAINERS: LiveDockerContainer[] = [
+  {
+    container_name: 'rsi-spectral-gpu0',
+    image: 'rsi-runner:synthetic',
+    status_text: 'Up 1 hour',
+    uptime: 'Up 1h 24m',
+    competition: 'demo-spectral-2026',
+    competition_title: 'Demo Spectral 2026',
+    run_id: 'rsi-spectral-v4-blend',
+    gpu_slot: 'GPU 0',
+    brain_model: 'synthetic-brain-v2',
+    worker_model: 'synthetic-worker-fast',
+    harness_id: 'rsi-harness-01',
+    current_stage: 'train',
+    current_round: 3
+  },
+  {
+    container_name: 'rsi-tabular-gpu1',
+    image: 'rsi-runner:synthetic',
+    status_text: 'Up 42 minutes',
+    uptime: 'Up 42m',
+    competition: 'demo-tabular-2026',
+    competition_title: 'Demo Tabular 2026',
+    run_id: null,
+    gpu_slot: 'GPU 1',
+    brain_model: 'synthetic-brain-v2',
+    worker_model: null,
+    harness_id: 'rsi-harness-02',
+    current_stage: 'blend',
+    current_round: 2
+  }
+]
+
+export const SYNTHETIC_LIVE_API_PAYLOAD = {
+  ...SYNTHETIC_API_PAYLOAD,
+  competitions: SYNTHETIC_API_PAYLOAD.competitions.map((c) =>
+    c.slug === 'demo-spectral-2026'
+      ? { ...c, running_docker_count: 1, running_docker_names: ['rsi-spectral-gpu0'] }
+      : { ...c, running_docker_count: 1, running_docker_names: ['rsi-tabular-gpu1'] }
+  ),
+  summary: {
+    ...SYNTHETIC_API_PAYLOAD.summary,
+    running_docker_count: 2
+  },
+  live_docker_containers: SYNTHETIC_LIVE_DOCKER_CONTAINERS
+}
+
+const normalizedLive = normalizeRsiPayload(SYNTHETIC_LIVE_API_PAYLOAD)
+if (!normalizedLive.ok) {
+  throw new Error(`Invalid SYNTHETIC_LIVE_API_PAYLOAD: ${normalizedLive.message}`)
+}
+
+export const SYNTHETIC_LIVE_SNAPSHOT: RsiBoardSnapshot = enforceSnapshotPayloadBudget({
+  ...SYNTHETIC_SNAPSHOT,
+  competitions: normalizedLive.competitions,
+  summary: normalizedLive.summary,
+  liveDockerAvailable: normalizedLive.liveDockerAvailable,
+  runningDockerCount: normalizedLive.runningDockerCount,
+  liveDockerContainers: normalizedLive.liveDockerContainers,
+  experiments: normalizedLive.experiments
+})
+
+export function buildOversizedSyntheticSnapshot(
+  count = 160,
+  opts: { withLiveDocker?: boolean } = {}
+): RsiBoardSnapshot {
   const longText = 'Detailed synthetic experiment narrative with feature ablation notes. '.repeat(25)
   const heavyWeights: Record<string, number> = {}
   for (let w = 0; w < 14; w += 1) {
@@ -493,13 +564,18 @@ export function buildOversizedSyntheticSnapshot(count = 160): RsiBoardSnapshot {
     })
   }
 
+  const withLiveDocker = Boolean(opts.withLiveDocker)
   return {
     ...SYNTHETIC_SNAPSHOT,
     experiments,
+    liveDockerAvailable: withLiveDocker,
+    runningDockerCount: withLiveDocker ? SYNTHETIC_LIVE_DOCKER_CONTAINERS.length : 0,
+    liveDockerContainers: withLiveDocker ? SYNTHETIC_LIVE_DOCKER_CONTAINERS : [],
     summary: {
       ...SYNTHETIC_SNAPSHOT.summary,
       total: count,
-      pending: 2
+      pending: 2,
+      running_docker_count: withLiveDocker ? SYNTHETIC_LIVE_DOCKER_CONTAINERS.length : 0
     },
     budget: {
       bytes: 0,

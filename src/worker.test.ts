@@ -3,7 +3,11 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, describe, mockHost, mountWorker, test } from 'orca/testing'
-import { buildOversizedSyntheticSnapshot, SYNTHETIC_API_PAYLOAD } from './fixtures'
+import {
+  buildOversizedSyntheticSnapshot,
+  SYNTHETIC_API_PAYLOAD,
+  SYNTHETIC_LIVE_API_PAYLOAD
+} from './fixtures'
 import {
   buildApiRequestUrl,
   buildRemotePythonProbeScript,
@@ -174,9 +178,48 @@ describe('SSH safety, loopback SSRF guard, proxy bypass, and payload budget', ()
     assert.equal(parsed.ok, true)
     if (parsed.ok) {
       assert.equal(parsed.experiments.length, 7)
+      // Pre-Item-226 payload falls back cleanly with liveDockerAvailable=false
+      assert.equal(parsed.liveDockerAvailable, false)
+      assert.equal(parsed.runningDockerCount, 0)
+      assert.deepEqual(parsed.liveDockerContainers, [])
+      assert.equal(parsed.summary.running_docker_count, 0)
+      assert.equal(parsed.competitions[0].running_docker_count, 0)
       // sub:9000103 has synced_to_alice: true -> normalized to synced_to_main: true without hardcoding account names
       const tabBeat = parsed.experiments.find((e) => e.id === 'sub:9000103')
       assert.equal(tabBeat?.details.synced_to_main, true)
+    }
+
+    // Item-226 payload with live Docker telemetry parses cleanly & deduplicates containers
+    const livePayloadWithDup = {
+      ...SYNTHETIC_LIVE_API_PAYLOAD,
+      live_docker_containers: [
+        ...SYNTHETIC_LIVE_API_PAYLOAD.live_docker_containers,
+        SYNTHETIC_LIVE_API_PAYLOAD.live_docker_containers[0]
+      ]
+    }
+    const parsedLive = normalizeRsiPayload(livePayloadWithDup)
+    assert.equal(parsedLive.ok, true)
+    if (parsedLive.ok) {
+      assert.equal(parsedLive.liveDockerAvailable, true)
+      assert.equal(parsedLive.runningDockerCount, 2)
+      assert.equal(parsedLive.liveDockerContainers.length, 2)
+      assert.equal(parsedLive.liveDockerContainers[0].container_name, 'rsi-spectral-gpu0')
+      assert.equal(parsedLive.liveDockerContainers[0].gpu_slot, 'GPU 0')
+      assert.equal(parsedLive.liveDockerContainers[0].current_round, 3)
+      assert.equal(parsedLive.competitions[0].running_docker_count, 1)
+      assert.deepEqual(parsedLive.competitions[0].running_docker_names, ['rsi-spectral-gpu0'])
+    }
+
+    // When summary.running_docker_count is omitted but live_docker_containers is present, derive length
+    const arrayOnlyPayload = {
+      ...SYNTHETIC_LIVE_API_PAYLOAD,
+      summary: { ...SYNTHETIC_API_PAYLOAD.summary }
+    }
+    const parsedArrayOnly = normalizeRsiPayload(arrayOnlyPayload)
+    assert.equal(parsedArrayOnly.ok, true)
+    if (parsedArrayOnly.ok) {
+      assert.equal(parsedArrayOnly.liveDockerAvailable, true)
+      assert.equal(parsedArrayOnly.runningDockerCount, 2)
     }
 
     // Null account falls back to unknown/本地 and details.notes falls back into notes_excerpt
@@ -215,8 +258,8 @@ describe('SSH safety, loopback SSRF guard, proxy bypass, and payload budget', ()
     )
   })
 
-  test('enforces <200 KiB payload budget progressively while preserving all pending & newest rows', () => {
-    const huge = buildOversizedSyntheticSnapshot(160)
+  test('enforces <200 KiB payload budget progressively while preserving live_docker_containers, pending & newest rows', () => {
+    const huge = buildOversizedSyntheticSnapshot(160, { withLiveDocker: true })
     const rawBytes = measureSnapshotBytes(huge)
     assert.ok(rawBytes > 250 * 1024, `Expected oversized fixture > 250 KiB, got ${rawBytes}`)
 
@@ -228,6 +271,13 @@ describe('SSH safety, loopback SSRF guard, proxy bypass, and payload budget', ()
     assert.equal(trimmed.budget.bytes, finalBytes)
     assert.equal(trimmed.budget.totalCount, 160)
     assert.equal(trimmed.budget.returnedCount, trimmed.experiments.length)
+
+    // live_docker_containers and runningDockerCount must remain completely intact after trimming
+    assert.equal(trimmed.liveDockerAvailable, true)
+    assert.equal(trimmed.runningDockerCount, 2)
+    assert.equal(trimmed.liveDockerContainers.length, 2)
+    assert.equal(trimmed.liveDockerContainers[0].container_name, 'rsi-spectral-gpu0')
+    assert.equal(trimmed.liveDockerContainers[1].container_name, 'rsi-tabular-gpu1')
 
     // All pending rows must survive trimming
     const pendingIds = trimmed.experiments.filter((e) => e.status === 'pending').map((e) => e.id)
@@ -380,15 +430,17 @@ describe('Worker lifecycle, RPC roundtrips, SWR fallback & filter persistence', 
       const cmdRes = await worker.command(REFRESH_COMMAND_ID)
       assert.match(String(cmdRes), /RSI refresh failed/)
 
-      // Verify direct save/load atomic persistence helper
+      // Verify direct save/load atomic persistence helper including status='running'
       assert.equal(
         savePersistedUiFilters(
-          { competition: 'all', account: 'alice-main', status: 'pure_rsi', search: '' },
+          { competition: 'all', account: 'alice-main', status: 'running', search: '' },
           filterCachePath
         ),
         true
       )
-      assert.equal(loadPersistedUiFilters(filterCachePath).account, 'alice-main')
+      const reloaded = loadPersistedUiFilters(filterCachePath)
+      assert.equal(reloaded.account, 'alice-main')
+      assert.equal(reloaded.status, 'running')
       await worker.deactivate()
     } finally {
       cleanupRef.fn?.()

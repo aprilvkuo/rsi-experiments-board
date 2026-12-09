@@ -1,8 +1,9 @@
 import { assert, describe, test } from 'orca/testing'
-import { SYNTHETIC_SNAPSHOT } from './fixtures'
+import { SYNTHETIC_LIVE_SNAPSHOT, SYNTHETIC_SNAPSHOT } from './fixtures'
 import {
   buildStatusBarSummary,
   computeKpiCounts,
+  countActiveRunningDocker,
   DEFAULT_UI_FILTERS,
   filterExperiments,
   formatCompactScore,
@@ -94,7 +95,8 @@ describe('RSI scoring, filtering, verdict mapping & status bar summary', () => {
       submitted: 5,
       pending: 1,
       beatsOpensota: 2,
-      pureRsiRuns: 2
+      pureRsiRuns: 2,
+      runningDocker: 0
     })
 
     const filters = { ...DEFAULT_UI_FILTERS, account: 'bob-test' }
@@ -105,8 +107,80 @@ describe('RSI scoring, filtering, verdict mapping & status bar summary', () => {
       submitted: 2,
       pending: 1,
       beatsOpensota: 1,
-      pureRsiRuns: 0
+      pureRsiRuns: 0,
+      runningDocker: 0
     })
+
+    const liveUnfiltered = computeKpiCounts(
+      SYNTHETIC_LIVE_SNAPSHOT.experiments,
+      SYNTHETIC_LIVE_SNAPSHOT.summary,
+      DEFAULT_UI_FILTERS,
+      SYNTHETIC_LIVE_SNAPSHOT.runningDockerCount
+    )
+    assert.equal(liveUnfiltered.runningDocker, 2)
+  })
+
+  test('filters running experiments using authoritative live_docker_containers when available and falls back safely when absent', () => {
+    // Live Docker available: container 1 matches exact run_id, container 2 (no run_id) matches competition
+    const liveMatched = filterExperiments(
+      SYNTHETIC_LIVE_SNAPSHOT.experiments,
+      { ...DEFAULT_UI_FILTERS, status: 'running' },
+      {
+        liveDockerAvailable: true,
+        liveDockerContainers: SYNTHETIC_LIVE_SNAPSHOT.liveDockerContainers
+      }
+    )
+    assert.deepEqual(
+      liveMatched.map((e) => e.id),
+      ['sub:9000101', 'sub:9000103', 'sub:9000104', 'run:local-tab-007']
+    )
+
+    // Stale log-mtime status='running' is suppressed when liveDockerAvailable=true and 0 containers running
+    const staleRunningExps = SYNTHETIC_SNAPSHOT.experiments.map((e, idx) =>
+      idx === 5 ? { ...e, status: 'running' } : e
+    )
+    const suppressed = filterExperiments(
+      staleRunningExps,
+      { ...DEFAULT_UI_FILTERS, status: 'running' },
+      { liveDockerAvailable: true, liveDockerContainers: [] }
+    )
+    assert.equal(suppressed.length, 0)
+
+    // Pre-Item-226 fallback (liveDockerAvailable=false): falls back cleanly to exp.status === 'running'
+    const fallbackMatched = filterExperiments(
+      staleRunningExps,
+      { ...DEFAULT_UI_FILTERS, status: 'running' },
+      { liveDockerAvailable: false, liveDockerContainers: [] }
+    )
+    assert.deepEqual(
+      fallbackMatched.map((e) => e.id),
+      ['run:rsi-local-006']
+    )
+
+    // Filter state normalization preserves status='running'
+    assert.equal(normalizeUiFilterState({ status: 'running' }).status, 'running')
+  })
+
+  test('shows live running Docker count prominently in status bar and updates dynamically with filters', () => {
+    const liveBar = buildStatusBarSummary(SYNTHETIC_LIVE_SNAPSHOT, 'summary', DEFAULT_UI_FILTERS)
+    assert.equal(liveBar.visible, true)
+    assert.equal(liveBar.tone, 'success')
+    assert.equal(liveBar.text, 'RSI 7 · 2在跑 · 2超SOTA · 1计分')
+    assert.match(liveBar.tooltip, /在跑 Docker 2/)
+    assert.match(liveBar.tooltip, /rsi-spectral-gpu0/)
+
+    // Filtered to one competition: running count narrows to 1
+    const compFilter = { ...DEFAULT_UI_FILTERS, competition: 'demo-tabular-2026' }
+    assert.equal(countActiveRunningDocker(SYNTHETIC_LIVE_SNAPSHOT, compFilter), 1)
+    const compBar = buildStatusBarSummary(SYNTHETIC_LIVE_SNAPSHOT, 'summary', compFilter)
+    assert.equal(compBar.text, 'RSI 3 · 1在跑 · 1超SOTA (筛)')
+    assert.equal(compBar.tone, 'success')
+
+    // Filtered by unmatched search: running count drops to 0 and reverts to submitted format
+    const noDockerFilter = { ...DEFAULT_UI_FILTERS, search: 'tabnet' }
+    assert.equal(countActiveRunningDocker(SYNTHETIC_LIVE_SNAPSHOT, noDockerFilter), 0)
+    const noDockerBar = buildStatusBarSummary(SYNTHETIC_LIVE_SNAPSHOT, 'summary', noDockerFilter)
+    assert.equal(noDockerBar.text, 'RSI 1 · 0提 · 0超SOTA (筛)')
   })
 
   test('builds status bar summary for healthy, filtered, degraded, api_not_ready, errors-only, and off modes', () => {

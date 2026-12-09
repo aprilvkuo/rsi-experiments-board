@@ -8,6 +8,7 @@
 
   const STATUS_FILTERS = [
     { value: 'all', label: '全部' },
+    { value: 'running', label: '仅看在跑' },
     { value: 'submitted', label: '已提交' },
     { value: 'pending', label: '计分中' },
     { value: 'beat', label: '超 SOTA' },
@@ -143,6 +144,77 @@
     return exp.sota_verdict === 'beat' || exp.sota_verdict === 'tied' || exp.sota_verdict === 'behind'
   }
 
+  function isLiveRunningExperiment(exp, liveDockerContainers, liveDockerAvailable) {
+    if (liveDockerAvailable) {
+      if (!Array.isArray(liveDockerContainers) || liveDockerContainers.length === 0) {
+        return false
+      }
+      for (let i = 0; i < liveDockerContainers.length; i += 1) {
+        const container = liveDockerContainers[i]
+        if (!container) continue
+        if (container.run_id) {
+          if (exp.run_id && exp.run_id === container.run_id) {
+            return true
+          }
+        } else if (container.competition && exp.competition === container.competition) {
+          return true
+        }
+      }
+      return false
+    }
+    return String(exp.status || '').toLowerCase() === 'running'
+  }
+
+  function matchesDockerContainerSearch(container, query) {
+    const trimmed = String(query || '').trim().toLowerCase()
+    if (!trimmed) return true
+    const tokens = trimmed.split(/\s+/).filter(Boolean)
+    if (tokens.length === 0) return true
+    const parts = [
+      container.container_name,
+      container.image,
+      container.status_text,
+      container.uptime,
+      container.competition,
+      container.competition_title,
+      container.run_id,
+      container.gpu_slot,
+      container.brain_model,
+      container.worker_model,
+      container.harness_id,
+      container.current_stage,
+      container.current_round !== null && container.current_round !== undefined
+        ? String(container.current_round)
+        : null
+    ]
+    const haystack = parts.filter(Boolean).join(' ').toLowerCase()
+    return tokens.every((tok) => haystack.includes(tok))
+  }
+
+  function countActiveRunningDocker(snap, filters) {
+    if (!snap || !snap.liveDockerAvailable) return 0
+    if (!hasActiveFilters(filters)) {
+      return Number(snap.runningDockerCount || 0)
+    }
+    const containers = Array.isArray(snap.liveDockerContainers) ? snap.liveDockerContainers : []
+    if (containers.length > 0) {
+      return containers.filter((container) => {
+        if (filters.competition !== 'all' && container.competition !== filters.competition) {
+          return false
+        }
+        if (filters.search && !matchesDockerContainerSearch(container, filters.search)) {
+          return false
+        }
+        return true
+      }).length
+    }
+    if (filters.competition !== 'all' && Array.isArray(snap.competitions)) {
+      const comp = snap.competitions.find((c) => c.slug === filters.competition)
+      return comp && typeof comp.running_docker_count === 'number' ? comp.running_docker_count : 0
+    }
+    return Number(snap.runningDockerCount || 0)
+  }
+
   function hasActiveFilters(filters) {
     return (
       (filters.competition && filters.competition !== 'all') ||
@@ -178,11 +250,19 @@
     return tokens.every((tok) => haystack.includes(tok))
   }
 
-  function filterExperiments(experiments, filters) {
+  function filterExperiments(experiments, filters, dockerCtx) {
     const list = Array.isArray(experiments) ? experiments : []
+    const liveAvailable = Boolean(dockerCtx && dockerCtx.liveDockerAvailable)
+    const liveContainers = dockerCtx && dockerCtx.liveDockerContainers
     return list.filter((exp) => {
       if (filters.competition !== 'all' && exp.competition !== filters.competition) return false
       if (filters.account !== 'all' && (exp.account || '') !== filters.account) return false
+      if (
+        filters.status === 'running' &&
+        !isLiveRunningExperiment(exp, liveContainers, liveAvailable)
+      ) {
+        return false
+      }
       if (filters.status === 'submitted' && !isSubmittedExperiment(exp)) return false
       if (filters.status === 'pending' && !isPendingExperiment(exp)) return false
       if (filters.status === 'beat' && exp.sota_verdict !== 'beat') return false
@@ -192,14 +272,18 @@
     })
   }
 
-  function computeKpiCounts(filtered, summary, filters) {
+  function computeKpiCounts(filtered, summary, filters, runningDockerCount) {
     if (!hasActiveFilters(filters) && summary) {
       return {
         total: Number(summary.total || 0),
         submitted: Number(summary.submitted || 0),
         pending: Number(summary.pending || 0),
         beatsOpensota: Number(summary.beats_opensota || 0),
-        pureRsiRuns: Number(summary.pure_rsi_runs || 0)
+        pureRsiRuns: Number(summary.pure_rsi_runs || 0),
+        runningDocker:
+          typeof runningDockerCount === 'number'
+            ? runningDockerCount
+            : Number(summary.running_docker_count || 0)
       }
     }
     let submitted = 0
@@ -222,7 +306,8 @@
       submitted,
       pending,
       beatsOpensota,
-      pureRsiRuns
+      pureRsiRuns,
+      runningDocker: typeof runningDockerCount === 'number' ? runningDockerCount : 0
     }
   }
 
@@ -273,16 +358,20 @@
     } else if (comp.open_sota_score !== null && comp.open_sota_score !== undefined) {
       parts.push(`OS ${formatCompactScore(comp.open_sota_score)}`)
     }
+    const runningCount = Number(comp.running_docker_count || 0)
+    if (Number.isFinite(runningCount) && runningCount > 0) {
+      parts.push(`${runningCount}在跑`)
+    }
     return parts.join(' · ')
   }
 
-  function getSourceBadge(exp) {
+  function getSourceBadge(exp, liveDockerContainers, liveDockerAvailable) {
     const statusLower = String(exp.status || '').toLowerCase()
     const isPure = isPureRsiExperiment(exp)
     if (isPendingExperiment(exp)) {
       return { text: '计分中', cls: 'is-pending', pulse: true }
     }
-    if (statusLower === 'running') {
+    if (isLiveRunningExperiment(exp, liveDockerContainers, liveDockerAvailable)) {
       return { text: isPure ? 'RSI 运行中' : '运行中', cls: 'is-running', pulse: true }
     }
     if (statusLower === 'failed') {
@@ -298,6 +387,135 @@
       return { text: '已提', cls: 'is-submitted', pulse: false }
     }
     return { text: '本地', cls: '', pulse: false }
+  }
+
+  function formatDockerStageBadge(container) {
+    const stage = container.current_stage ? String(container.current_stage).trim() : ''
+    const round =
+      container.current_round !== null && container.current_round !== undefined && String(container.current_round).trim()
+        ? String(container.current_round).trim()
+        : ''
+    if (round && stage) {
+      const rLabel = /^\d+$/.test(round) ? `R${round}` : round
+      return `${rLabel} · ${stage}`
+    }
+    if (round) {
+      return /^\d+$/.test(round) ? `R${round}` : round
+    }
+    return stage
+  }
+
+  function formatDockerModels(container) {
+    const brain = container.brain_model ? String(container.brain_model).trim() : ''
+    const worker = container.worker_model ? String(container.worker_model).trim() : ''
+    if (brain && worker && brain !== worker) return `${brain} / ${worker}`
+    return brain || worker || ''
+  }
+
+  function isDockerRowSelected(container, filters, activeDockerContainer) {
+    if (activeDockerContainer && activeDockerContainer === container.container_name) {
+      return true
+    }
+    const targetComp = container.competition || 'all'
+    const targetSearch = container.run_id || ''
+    if (targetComp === 'all' && !targetSearch) return false
+    return filters.competition === targetComp && filters.search.trim() === targetSearch
+  }
+
+  function renderLiveDockerPanel(snap, filters, uiState) {
+    const liveAvailable = Boolean(snap.liveDockerAvailable)
+    const containers = Array.isArray(snap.liveDockerContainers) ? snap.liveDockerContainers : []
+    const runningCount = liveAvailable
+      ? Number(
+          typeof snap.runningDockerCount === 'number'
+            ? snap.runningDockerCount
+            : containers.length
+        )
+      : 0
+    const isLive = runningCount > 0
+    const collapsed = Boolean(uiState.dockerCollapsed)
+    const activeDockerContainer = uiState.activeDockerContainer || null
+
+    const rowsHtml =
+      containers.length > 0 && !collapsed
+        ? `
+          <div class="rsi-docker-list" data-morph-key="live-docker-list">
+            ${containers
+              .map((c) => {
+                const compLabel = c.competition_title || c.competition || '未关联赛题'
+                const stageBadge = formatDockerStageBadge(c)
+                const modelsText = formatDockerModels(c)
+                const uptimeText = c.uptime || c.status_text || ''
+                const isSelected = isDockerRowSelected(c, filters, activeDockerContainer)
+                const rowTitleParts = [c.container_name]
+                if (c.competition_title || c.competition) rowTitleParts.push(c.competition_title || c.competition)
+                if (c.run_id) rowTitleParts.push(`run_id: ${c.run_id}`)
+                if (c.gpu_slot) rowTitleParts.push(`GPU: ${c.gpu_slot}`)
+                if (modelsText) rowTitleParts.push(`模型: ${modelsText}`)
+                const rowTitle = `${rowTitleParts.join(' · ')}（点击按该容器筛选）`
+                return `
+                  <button
+                    type="button"
+                    class="rsi-docker-row${isSelected ? ' is-active' : ''}"
+                    data-action="filter-docker"
+                    data-docker-name="${escapeHtml(c.container_name)}"
+                    data-docker-comp="${escapeHtml(c.competition || '')}"
+                    data-docker-run="${escapeHtml(c.run_id || '')}"
+                    data-morph-key="docker:${escapeHtml(c.container_name)}"
+                    title="${escapeHtml(rowTitle)}"
+                  >
+                    <div class="rsi-docker-row-top">
+                      <div class="rsi-docker-name-wrap">
+                        <span class="rsi-pulse-dot" aria-hidden="true"></span>
+                        <span class="rsi-docker-name">${escapeHtml(c.container_name)}</span>
+                        ${c.gpu_slot ? `<span class="rsi-docker-gpu">${escapeHtml(c.gpu_slot)}</span>` : ''}
+                      </div>
+                      ${uptimeText ? `<span class="rsi-docker-uptime">${escapeHtml(uptimeText)}</span>` : ''}
+                    </div>
+                    <div class="rsi-docker-row-meta">
+                      <span class="rsi-docker-comp" title="${escapeHtml(compLabel)}">${escapeHtml(compLabel)}</span>
+                      ${stageBadge ? `<span class="rsi-docker-stage" title="${escapeHtml(stageBadge)}">${escapeHtml(stageBadge)}</span>` : ''}
+                      ${modelsText ? `<span class="rsi-docker-models" title="${escapeHtml(modelsText)}">${escapeHtml(modelsText)}</span>` : ''}
+                    </div>
+                  </button>
+                `
+              })
+              .join('')}
+          </div>
+        `
+        : ''
+
+    const rightControlsHtml = isLive
+      ? `
+        <button
+          type="button"
+          class="rsi-docker-mini-btn${filters.status === 'running' ? ' is-active' : ''}"
+          data-action="set-status"
+          data-status="running"
+          title="仅查看在跑 Docker 关联实验"
+        >仅看在跑</button>
+        ${
+          containers.length > 0
+            ? `<button type="button" class="rsi-docker-mini-btn" data-action="toggle-docker-strip" aria-expanded="${collapsed ? 'false' : 'true'}">${collapsed ? `展开 ${containers.length} ▸` : '收起 ▾'}</button>`
+            : ''
+        }
+      `
+      : `<span class="rsi-docker-hint">${liveAvailable ? '当前无运行容器' : '待后端启用容器遥测'}</span>`
+
+    return `
+      <section class="rsi-docker-panel${isLive ? ' is-live' : ''}" data-morph-key="live-docker-panel">
+        <div class="rsi-docker-bar">
+          <div class="rsi-docker-bar-left">
+            <span class="rsi-docker-dot${isLive ? ' is-live' : ''}" aria-hidden="true"></span>
+            <span class="rsi-docker-label">在跑 Docker: <span class="rsi-docker-count">${runningCount}</span>${containers.length > 0 ? ' · 在跑 RSI Docker 容器' : ''}</span>
+          </div>
+          <div class="rsi-docker-bar-right">
+            ${rightControlsHtml}
+          </div>
+        </div>
+        ${rowsHtml}
+      </section>
+    `
   }
 
   function isSyncedToMain(details) {
@@ -449,9 +667,13 @@
     `
   }
 
-  function renderExperimentCard(exp, isOpen, nowMs) {
+  function renderExperimentCard(exp, isOpen, nowMs, dockerCtx) {
     const verdict = getVerdictMeta(exp.sota_verdict)
-    const sourceBadge = getSourceBadge(exp)
+    const sourceBadge = getSourceBadge(
+      exp,
+      dockerCtx && dockerCtx.liveDockerContainers,
+      Boolean(dockerCtx && dockerCtx.liveDockerAvailable)
+    )
     const isMainAcct = exp.account_role === 'main'
     const roleShort = isMainAcct ? '主' : exp.account_role === 'test' ? '测' : '外'
     const acctDisplay = exp.account
@@ -656,9 +878,21 @@
         `
         : ''
 
-    const filtered = filterExperiments(snap.experiments, filters)
-    const kpi = computeKpiCounts(filtered, snap.summary, filters)
+    const dockerCtx = {
+      liveDockerAvailable: Boolean(snap.liveDockerAvailable),
+      liveDockerContainers: Array.isArray(snap.liveDockerContainers) ? snap.liveDockerContainers : []
+    }
+    const filtered = filterExperiments(snap.experiments, filters, dockerCtx)
+    const activeRunningDocker = countActiveRunningDocker(snap, filters)
+    const kpi = computeKpiCounts(filtered, snap.summary, filters, activeRunningDocker)
     const filteredActive = hasActiveFilters(filters)
+    const totalRunningDocker = dockerCtx.liveDockerAvailable
+      ? Number(
+          typeof snap.runningDockerCount === 'number'
+            ? snap.runningDockerCount
+            : dockerCtx.liveDockerContainers.length
+        )
+      : 0
 
     const kpiHtml = `
       <section class="rsi-kpi-grid" data-morph-key="kpi-grid">
@@ -685,9 +919,12 @@
       </section>
     `
 
+    const liveDockerHtml = renderLiveDockerPanel(snap, filters, uiState)
+
     const competitions = Array.isArray(snap.competitions) ? snap.competitions : []
+    const allCompSuffix = totalRunningDocker > 0 ? ` · ${totalRunningDocker}在跑` : ''
     const compOptionsHtml = [
-      `<option value="all"${filters.competition === 'all' ? ' selected' : ''}>全部赛题 (${competitions.length} 场 · ${snap.summary ? snap.summary.total : snap.experiments.length} 条)</option>`,
+      `<option value="all"${filters.competition === 'all' ? ' selected' : ''}>全部赛题 (${competitions.length} 场 · ${snap.summary ? snap.summary.total : snap.experiments.length} 条${allCompSuffix})</option>`,
       ...competitions.map((comp) => {
         const selected = filters.competition === comp.slug ? ' selected' : ''
         return `<option value="${escapeHtml(comp.slug)}"${selected}>${escapeHtml(formatCompetitionOptionLabel(comp))}</option>`
@@ -714,7 +951,12 @@
 
     const statusPillsHtml = STATUS_FILTERS.map((s) => {
       const active = filters.status === s.value ? ' is-active' : ''
-      return `<button type="button" class="rsi-pill${active}" data-action="set-status" data-status="${s.value}" data-morph-key="st:${s.value}">${s.label}</button>`
+      const isLiveRunningPill = s.value === 'running' && totalRunningDocker > 0
+      const extraCls = isLiveRunningPill ? ' is-live-running' : ''
+      const content = isLiveRunningPill
+        ? `<span class="rsi-pulse-dot" aria-hidden="true"></span><span>${s.label}</span><span class="rsi-pill-count">${totalRunningDocker}</span>`
+        : s.label
+      return `<button type="button" class="rsi-pill${extraCls}${active}" data-action="set-status" data-status="${s.value}" data-morph-key="st:${s.value}">${content}</button>`
     }).join('')
 
     const filtersHtml = `
@@ -750,7 +992,7 @@
       slice.length > 0
         ? `
           <main class="rsi-list" data-morph-key="exp-list">
-            ${slice.map((exp) => renderExperimentCard(exp, Boolean(openDetails[exp.id]), now)).join('')}
+            ${slice.map((exp) => renderExperimentCard(exp, Boolean(openDetails[exp.id]), now, dockerCtx)).join('')}
           </main>
         `
         : `
@@ -780,7 +1022,7 @@
       </footer>
     `
 
-    return `${headerHtml}${bannerHtml}${kpiHtml}${filtersHtml}${listHtml}${moreHtml}${footerHtml}`
+    return `${headerHtml}${bannerHtml}${kpiHtml}${liveDockerHtml}${filtersHtml}${listHtml}${moreHtml}${footerHtml}`
   }
 
   // ===== Keyed DOM Morphing (focus-safe & scroll-safe) =====
@@ -919,6 +1161,8 @@
       search: '',
       visibleLimit: PAGE_STEP,
       openDetails: Object.create(null),
+      dockerCollapsed: false,
+      activeDockerContainer: null,
       filterSyncTimer: null,
       hasSyncedInitialFilters: false,
       lastSyncedFilterJson: '',
@@ -1068,6 +1312,7 @@
         const nextStatus = target.getAttribute('data-status') || 'all'
         if (VALID_STATUS.has(nextStatus)) {
           state.status = state.status === nextStatus && nextStatus !== 'all' ? 'all' : nextStatus
+          state.activeDockerContainer = null
           state.visibleLimit = PAGE_STEP
           persistPrefs()
           render()
@@ -1075,9 +1320,44 @@
         }
         return
       }
+      if (action === 'toggle-docker-strip') {
+        state.dockerCollapsed = !state.dockerCollapsed
+        render()
+        return
+      }
+      if (action === 'filter-docker') {
+        const dockerName = target.getAttribute('data-docker-name') || ''
+        const dockerComp = target.getAttribute('data-docker-comp') || ''
+        const dockerRun = target.getAttribute('data-docker-run') || ''
+        const targetComp = dockerComp || 'all'
+        const targetSearch = dockerRun || (targetComp === 'all' ? dockerName : '')
+        const isAlreadySelected =
+          (state.activeDockerContainer && state.activeDockerContainer === dockerName) ||
+          ((targetComp !== 'all' || targetSearch !== '') &&
+            state.competition === targetComp &&
+            state.search.trim() === targetSearch)
+
+        if (isAlreadySelected) {
+          state.competition = 'all'
+          state.search = ''
+          state.activeDockerContainer = null
+        } else {
+          state.competition = targetComp
+          state.search = targetSearch
+          state.account = 'all'
+          state.status = 'all'
+          state.activeDockerContainer = dockerName || null
+        }
+        state.visibleLimit = PAGE_STEP
+        persistPrefs()
+        render()
+        syncFiltersToWorker(true)
+        return
+      }
       if (action === 'set-account') {
         const nextAcct = target.getAttribute('data-account') || 'all'
         state.account = state.account === nextAcct && nextAcct !== 'all' ? 'all' : nextAcct
+        state.activeDockerContainer = null
         state.visibleLimit = PAGE_STEP
         persistPrefs()
         render()
@@ -1086,6 +1366,7 @@
       }
       if (action === 'clear-search') {
         state.search = ''
+        state.activeDockerContainer = null
         state.visibleLimit = PAGE_STEP
         render()
         syncFiltersToWorker(true)
@@ -1096,6 +1377,7 @@
         state.account = 'all'
         state.status = 'all'
         state.search = ''
+        state.activeDockerContainer = null
         state.visibleLimit = PAGE_STEP
         persistPrefs()
         render()
@@ -1126,6 +1408,7 @@
       if (!el || !el.getAttribute) return
       if (el.getAttribute('data-filter') === 'competition') {
         state.competition = el.value || 'all'
+        state.activeDockerContainer = null
         state.visibleLimit = PAGE_STEP
         persistPrefs()
         render()
@@ -1138,6 +1421,7 @@
       if (!el || !el.getAttribute) return
       if (el.getAttribute('data-role') === 'search') {
         state.search = el.value || ''
+        state.activeDockerContainer = null
         state.visibleLimit = PAGE_STEP
         render()
         syncFiltersToWorker(false)
@@ -1189,6 +1473,8 @@
       formatCompactScore,
       formatSignedDelta,
       getVerdictMeta,
+      isLiveRunningExperiment,
+      countActiveRunningDocker,
       filterExperiments,
       computeKpiCounts,
       buildFilterSyncPayload,

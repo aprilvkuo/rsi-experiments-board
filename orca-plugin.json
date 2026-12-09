@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "rsi-experiments-board",
   "name": "RSI Experiments Board",
-  "version": "0.1.0",
-  "description": "Read-only cross-account RSI experiments sidebar board over SSH loopback API snapshots (<200 KiB), featuring 420px high-density cards, CV | LB | Δ OpenSOTA verdict badges, multi-dimensional filters, expandable experiment provenance, and status bar summary.",
+  "version": "0.1.1",
+  "description": "Read-only cross-account RSI experiments sidebar board over SSH loopback API snapshots (<200 KiB), featuring real-time Docker running container telemetry, 420px high-density cards, CV | LB | Δ OpenSOTA verdict badges, multi-dimensional filters, expandable experiment provenance, and status bar summary.",
   "author": {
     "name": "aprilvkuo",
     "url": "https://github.com/aprilvkuo"

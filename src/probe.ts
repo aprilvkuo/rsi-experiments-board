@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process'
-import { clampInteger, normalizeSotaVerdict } from './scoring'
+import { clampInteger, isLiveRunningExperiment, normalizeSotaVerdict } from './scoring'
 import type {
+  LiveDockerContainer,
   MetricDirection,
   PluginSettings,
   RsiAccount,
@@ -217,7 +218,7 @@ export function buildRemotePythonProbeScript(requestUrl: string, timeoutSec: num
     'req = urllib.request.Request(',
     '    url,',
     '    method="GET",',
-    '    headers={"Accept": "application/json", "User-Agent": "orca-rsi-experiments-board/0.1.0"},',
+    '    headers={"Accept": "application/json", "User-Agent": "orca-rsi-experiments-board/0.1.1"},',
     ')',
     '',
     'try:',
@@ -360,6 +361,38 @@ function asNullableString(raw: unknown): string | null {
   return trimmed ? trimmed : null
 }
 
+function asNullableRound(raw: unknown): number | string | null {
+  if (raw === null || raw === undefined) return null
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    return trimmed ? trimmed : null
+  }
+  return null
+}
+
+export function normalizeLiveDockerContainer(raw: unknown): LiveDockerContainer | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const obj = raw as Record<string, unknown>
+  const containerName = asNullableString(obj.container_name)
+  if (!containerName) return null
+  return {
+    container_name: containerName,
+    image: asNullableString(obj.image),
+    status_text: asNullableString(obj.status_text),
+    uptime: asNullableString(obj.uptime),
+    competition: asNullableString(obj.competition),
+    competition_title: asNullableString(obj.competition_title),
+    run_id: asNullableString(obj.run_id),
+    gpu_slot: asNullableString(obj.gpu_slot),
+    brain_model: asNullableString(obj.brain_model),
+    worker_model: asNullableString(obj.worker_model),
+    harness_id: asNullableString(obj.harness_id),
+    current_stage: asNullableString(obj.current_stage),
+    current_round: asNullableRound(obj.current_round)
+  }
+}
+
 function asStringArray(raw: unknown): string[] {
   if (!Array.isArray(raw)) return []
   const out: string[] = []
@@ -494,6 +527,9 @@ export function normalizeRsiPayload(rawPayload: unknown): {
   accounts: RsiAccount[]
   competitions: RsiCompetition[]
   summary: RsiSummary
+  liveDockerAvailable: boolean
+  runningDockerCount: number
+  liveDockerContainers: LiveDockerContainer[]
   experiments: RsiExperiment[]
 } | {
   ok: false
@@ -523,6 +559,46 @@ export function normalizeRsiPayload(rawPayload: unknown): {
     db_available: Boolean(rawSources.db_available)
   }
 
+  const rawSummary =
+    obj.summary && typeof obj.summary === 'object' && !Array.isArray(obj.summary)
+      ? (obj.summary as Record<string, unknown>)
+      : {}
+
+  const hasSummaryDockerCount = typeof rawSummary.running_docker_count === 'number'
+  const hasLiveDockerArray = Array.isArray(obj.live_docker_containers)
+  const liveDockerAvailable = hasSummaryDockerCount || hasLiveDockerArray
+
+  const liveDockerContainers: LiveDockerContainer[] = []
+  if (liveDockerAvailable && Array.isArray(obj.live_docker_containers)) {
+    const seenContainers = new Set<string>()
+    for (const item of obj.live_docker_containers) {
+      const normalizedContainer = normalizeLiveDockerContainer(item)
+      if (!normalizedContainer) continue
+      if (seenContainers.has(normalizedContainer.container_name)) continue
+      seenContainers.add(normalizedContainer.container_name)
+      liveDockerContainers.push(normalizedContainer)
+    }
+  }
+
+  const runningDockerCount = liveDockerAvailable
+    ? hasSummaryDockerCount &&
+      Number.isFinite(rawSummary.running_docker_count as number) &&
+      (rawSummary.running_docker_count as number) >= 0
+      ? Math.round(rawSummary.running_docker_count as number)
+      : liveDockerContainers.length
+    : 0
+
+  const containersByComp = new Map<string, string[]>()
+  for (const container of liveDockerContainers) {
+    if (!container.competition) continue
+    const list = containersByComp.get(container.competition)
+    if (list) {
+      list.push(container.container_name)
+    } else {
+      containersByComp.set(container.competition, [container.container_name])
+    }
+  }
+
   const accounts: RsiAccount[] = Array.isArray(obj.accounts)
     ? obj.accounts
         .map((item) => {
@@ -544,11 +620,23 @@ export function normalizeRsiPayload(rawPayload: unknown): {
 
   const competitions: RsiCompetition[] = Array.isArray(obj.competitions)
     ? obj.competitions
-        .map((item) => {
+        .map((item): RsiCompetition | null => {
           if (!item || typeof item !== 'object' || Array.isArray(item)) return null
           const c = item as Record<string, unknown>
           const slug = asNullableString(c.slug)
           if (!slug) return null
+          const rawDockerNames = liveDockerAvailable ? asStringArray(c.running_docker_names) : []
+          const derivedNames = liveDockerAvailable ? containersByComp.get(slug) || [] : []
+          const runningDockerNames = rawDockerNames.length > 0 ? rawDockerNames : derivedNames
+          const hasCompDockerCount =
+            typeof c.running_docker_count === 'number' &&
+            Number.isFinite(c.running_docker_count) &&
+            c.running_docker_count >= 0
+          const compRunningDockerCount = liveDockerAvailable
+            ? hasCompDockerCount
+              ? Math.round(c.running_docker_count as number)
+              : runningDockerNames.length
+            : 0
           return {
             slug,
             title: asNullableString(c.title) || slug,
@@ -560,7 +648,9 @@ export function normalizeRsiPayload(rawPayload: unknown): {
             all_own_best_account: asNullableString(c.all_own_best_account),
             count: asNonNegInt(c.count),
             submitted_count: asNonNegInt(c.submitted_count),
-            pending_count: asNonNegInt(c.pending_count)
+            pending_count: asNonNegInt(c.pending_count),
+            running_docker_count: compRunningDockerCount,
+            running_docker_names: runningDockerNames
           }
         })
         .filter((c): c is RsiCompetition => c !== null)
@@ -572,11 +662,6 @@ export function normalizeRsiPayload(rawPayload: unknown): {
         .filter((e): e is RsiExperiment => e !== null)
     : []
 
-  const rawSummary =
-    obj.summary && typeof obj.summary === 'object' && !Array.isArray(obj.summary)
-      ? (obj.summary as Record<string, unknown>)
-      : {}
-
   const summary: RsiSummary = {
     total: asNonNegInt(rawSummary.total, experiments.length),
     submitted: asNonNegInt(rawSummary.submitted),
@@ -584,6 +669,7 @@ export function normalizeRsiPayload(rawPayload: unknown): {
     local_only: asNonNegInt(rawSummary.local_only),
     beats_opensota: asNonNegInt(rawSummary.beats_opensota),
     pure_rsi_runs: asNonNegInt(rawSummary.pure_rsi_runs),
+    running_docker_count: runningDockerCount,
     by_account: asNumberRecord(rawSummary.by_account),
     by_source: asNumberRecord(rawSummary.by_source)
   }
@@ -596,6 +682,9 @@ export function normalizeRsiPayload(rawPayload: unknown): {
     accounts,
     competitions,
     summary,
+    liveDockerAvailable,
+    runningDockerCount,
+    liveDockerContainers,
     experiments
   }
 }
@@ -743,20 +832,24 @@ export function enforceSnapshotPayloadBudget(
     return current
   }
 
-  // Step 3: Slice experiments preserving all pending rows + newest non-pending rows
-  const pendingRows: RsiExperiment[] = []
+  // Step 3: Slice experiments preserving live-running & pending rows + newest rows
+  // (liveDockerContainers is preserved intact throughout all trimming steps)
+  const priorityRows: RsiExperiment[] = []
   const otherRows: RsiExperiment[] = []
   for (const exp of cappedExperiments) {
-    if (isPendingRow(exp)) {
-      pendingRows.push(exp)
+    if (
+      isPendingRow(exp) ||
+      isLiveRunningExperiment(exp, snapshot.liveDockerContainers, snapshot.liveDockerAvailable)
+    ) {
+      priorityRows.push(exp)
     } else {
       otherRows.push(exp)
     }
   }
-  pendingRows.sort(sortTimestampDesc)
+  priorityRows.sort(sortTimestampDesc)
   otherRows.sort(sortTimestampDesc)
 
-  const ordered = [...pendingRows, ...otherRows]
+  const ordered = [...priorityRows, ...otherRows]
   const pickSlice = (source: RsiExperiment[], count: number): RsiBoardSnapshot => {
     const kept = source.slice(0, count)
     // Preserve chronological order of kept items (newest first)
@@ -779,8 +872,8 @@ export function enforceSnapshotPayloadBudget(
     }
   }
 
-  // If even pending rows didn't all fit, retry after stripping heavy details
-  if (!best || best.experiments.length < pendingRows.length) {
+  // If even priority rows didn't all fit, retry after stripping heavy details
+  if (!best || best.experiments.length < priorityRows.length) {
     const stripped = stripDetailsForExtremeBudget(ordered)
     lo = 0
     hi = stripped.length
@@ -842,9 +935,13 @@ export function createEmptySnapshot(
       local_only: 0,
       beats_opensota: 0,
       pure_rsi_runs: 0,
+      running_docker_count: 0,
       by_account: {},
       by_source: {}
     },
+    liveDockerAvailable: false,
+    runningDockerCount: 0,
+    liveDockerContainers: [],
     experiments: [],
     budget: {
       bytes: 0,
@@ -992,6 +1089,9 @@ export async function collectRsiSnapshot(
       accounts: normalized.accounts,
       competitions: normalized.competitions,
       summary: normalized.summary,
+      liveDockerAvailable: normalized.liveDockerAvailable,
+      runningDockerCount: normalized.runningDockerCount,
+      liveDockerContainers: normalized.liveDockerContainers,
       experiments: normalized.experiments,
       budget: {
         bytes: 0,
