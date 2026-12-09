@@ -1,0 +1,135 @@
+{
+  "manifestVersion": 2,
+  "id": "rsi-experiments-board",
+  "name": "RSI Experiments Board",
+  "version": "0.1.0",
+  "description": "Read-only cross-account RSI experiments sidebar board over SSH loopback API snapshots (<200 KiB), featuring 420px high-density cards, CV | LB | Δ OpenSOTA verdict badges, multi-dimensional filters, expandable experiment provenance, and status bar summary.",
+  "author": {
+    "name": "aprilvkuo",
+    "url": "https://github.com/aprilvkuo"
+  },
+  "repository": "https://github.com/aprilvkuo/rsi-experiments-board",
+  "homepage": "https://github.com/aprilvkuo/rsi-experiments-board",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "capabilities": [
+    {
+      "kind": "settings:own"
+    }
+  ],
+  "contributes": {
+    "panels": [
+      {
+        "id": "board",
+        "title": "RSI 实验看板",
+        "icon": "activity",
+        "entry": "panel/index.html",
+        "ui": "html"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "summary",
+        "text": "RSI…",
+        "icon": "activity",
+        "tone": "neutral",
+        "tooltip": "RSI 实验看板：点击打开侧边栏",
+        "command": "rsi-experiments-board.open"
+      }
+    ],
+    "commands": [
+      {
+        "id": "rsi-experiments-board.open",
+        "title": "RSI Experiments Board: Open Panel",
+        "when": "global"
+      },
+      {
+        "id": "rsi-experiments-board.refresh",
+        "title": "RSI Experiments Board: Refresh Snapshot",
+        "when": "global"
+      }
+    ],
+    "settings": [
+      {
+        "key": "sshHost",
+        "title": "SSH hosts (priority order)",
+        "description": "Comma- or pipe-separated SSH host aliases tried in order (supports jump>target syntax, e.g. gpu3_ali,gpu3).",
+        "type": "string",
+        "default": "gpu3_ali,gpu3",
+        "placeholder": "gpu3_ali,gpu3"
+      },
+      {
+        "key": "apiUrl",
+        "title": "Remote loopback RSI API URL",
+        "description": "Loopback HTTP URL on the remote host (127.0.0.1 / localhost / [::1] only). Proxy environment variables are strictly bypassed.",
+        "type": "string",
+        "default": "http://127.0.0.1:8000/api/rsi-experiments",
+        "placeholder": "http://127.0.0.1:8000/api/rsi-experiments"
+      },
+      {
+        "key": "refreshIntervalSec",
+        "title": "Silent refresh interval (seconds)",
+        "description": "Background polling interval in seconds for status bar and open panels. Set to 0 to disable automatic refresh.",
+        "type": "integer",
+        "default": 90,
+        "minimum": 0,
+        "maximum": 3600
+      },
+      {
+        "key": "defaultOwnOnly",
+        "title": "Default own accounts only",
+        "description": "Pass own_only=true to the remote API to focus on owned main and test accounts.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "webUrl",
+        "title": "Web dashboard URL",
+        "description": "External dashboard URL opened from the panel header.",
+        "type": "string",
+        "default": "https://kaggle.egguo.com/",
+        "placeholder": "https://kaggle.egguo.com/"
+      },
+      {
+        "key": "sshTimeoutSec",
+        "title": "SSH timeout (seconds)",
+        "description": "Connection and read-only HTTP probe timeout per SSH target in seconds.",
+        "type": "integer",
+        "default": 12,
+        "minimum": 3,
+        "maximum": 60
+      },
+      {
+        "key": "limit",
+        "title": "Maximum experiments per snapshot",
+        "description": "Upper limit requested from the remote compact API (20 to 200).",
+        "type": "integer",
+        "default": 150,
+        "minimum": 20,
+        "maximum": 200
+      },
+      {
+        "key": "statusBarMode",
+        "title": "Status bar display mode",
+        "description": "Control what appears in Orca's bottom status bar.",
+        "type": "string",
+        "default": "summary",
+        "enum": [
+          "summary",
+          "errors-only",
+          "off"
+        ],
+        "enumLabels": [
+          "显示实验与 SOTA 汇总",
+          "仅异常时提示",
+          "关闭状态栏"
+        ]
+      }
+    ]
+  }
+}

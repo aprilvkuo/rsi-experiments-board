@@ -1,0 +1,1015 @@
+import { spawn, type ChildProcess } from 'node:child_process'
+import { clampInteger, normalizeSotaVerdict } from './scoring'
+import type {
+  MetricDirection,
+  PluginSettings,
+  RsiAccount,
+  RsiBoardSnapshot,
+  RsiCompetition,
+  RsiExperiment,
+  RsiExperimentDetails,
+  RsiSources,
+  RsiSummary,
+  SshRoute
+} from './types'
+
+export interface CommandExecOptions {
+  timeout: number
+  maxBuffer: number
+  env?: Record<string, string | undefined>
+  input?: string
+}
+
+export type CommandExecFn = (
+  file: string,
+  args: string[],
+  options: CommandExecOptions
+) => Promise<{ stdout: string; stderr: string }>
+
+export const MAX_SNAPSHOT_BYTES = 196 * 1024 // Strictly below 200 KiB (204,800 bytes)
+export const SUPPORTED_SCHEMA_VERSION = 1
+
+const DEFAULT_MAX_BUFFER = 8 * 1024 * 1024
+const SSH_TARGET_RE = /^[A-Za-z0-9._-]+(?:@[A-Za-z0-9._-]+)?$/
+const LOOPBACK_HTTP_URL_RE =
+  /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?(?:\/[^\s'"<>]*)?$/i
+
+export function isValidSshTarget(target: string): boolean {
+  const trimmed = target.trim()
+  if (!trimmed || trimmed.startsWith('-') || trimmed.length > 128) return false
+  return SSH_TARGET_RE.test(trimmed)
+}
+
+export function parseSshRoutes(raw: string): SshRoute[] {
+  const seen = new Set<string>()
+  const routes: SshRoute[] = []
+
+  const tokens = raw
+    .split(/[\n,|]+/)
+    .map((part) => part.trim())
+    .filter(Boolean)
+
+  for (const token of tokens) {
+    if (token.includes('>')) {
+      const parts = token.split('>').map((s) => s.trim())
+      if (parts.length !== 2) continue
+      const [jumpHost, target] = parts
+      if (!isValidSshTarget(jumpHost) || !isValidSshTarget(target)) continue
+      const display = `${jumpHost}>${target}`
+      if (seen.has(display)) continue
+      seen.add(display)
+      routes.push({ jumpHost, target, display })
+      continue
+    }
+
+    if (!isValidSshTarget(token)) continue
+    if (seen.has(token)) continue
+    seen.add(token)
+    routes.push({ target: token, display: token })
+  }
+
+  return routes
+}
+
+export function isValidLoopbackHttpUrl(raw: string): boolean {
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > 512 || trimmed.includes('@')) return false
+  const m = trimmed.match(LOOPBACK_HTTP_URL_RE)
+  if (!m) return false
+  if (m[1]) {
+    const port = Number(m[1])
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return false
+  }
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'http:') return false
+    if (parsed.username || parsed.password) return false
+    const host = parsed.hostname.toLowerCase()
+    return host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1'
+  } catch {
+    return false
+  }
+}
+
+export function sanitizeLoopbackHttpUrl(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback
+  const trimmed = raw.trim()
+  return isValidLoopbackHttpUrl(trimmed) ? trimmed : fallback
+}
+
+export function buildApiRequestUrl(
+  baseUrl: string,
+  opts: { ownOnly: boolean; limit: number }
+): string {
+  if (!isValidLoopbackHttpUrl(baseUrl)) {
+    throw new Error('Unsafe non-loopback API URL rejected')
+  }
+  const url = new URL(baseUrl.trim())
+  const safeLimit = clampInteger(opts.limit, 150, 20, 200)
+  url.searchParams.set('compact', 'true')
+  url.searchParams.set('own_only', opts.ownOnly ? 'true' : 'false')
+  url.searchParams.set('limit', String(safeLimit))
+  return url.toString()
+}
+
+export function buildExecEnv(): Record<string, string | undefined> {
+  const defaultPath = '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'
+  const existingPath = process.env.PATH || ''
+  const combinedPath = existingPath ? `${existingPath}:${defaultPath}` : defaultPath
+  return {
+    ...process.env,
+    LC_ALL: 'C',
+    LANG: 'C',
+    PATH: combinedPath
+  }
+}
+
+export function buildSshArgs(route: SshRoute, sshTimeoutSec: number): string[] {
+  const connectTimeout = clampInteger(sshTimeoutSec, 12, 3, 60)
+  const baseOpts = [
+    '-T',
+    '-o',
+    'BatchMode=yes',
+    '-o',
+    `ConnectTimeout=${connectTimeout}`,
+    '-o',
+    'StrictHostKeyChecking=accept-new',
+    '-o',
+    'ServerAliveInterval=4',
+    '-o',
+    'ServerAliveCountMax=2'
+  ]
+
+  if (route.jumpHost) {
+    if (!isValidSshTarget(route.jumpHost) || !isValidSshTarget(route.target)) {
+      throw new Error(`Unsafe SSH route rejected: ${route.jumpHost}>${route.target}`)
+    }
+    return [
+      ...baseOpts,
+      '--',
+      route.jumpHost,
+      'ssh',
+      ...baseOpts,
+      '--',
+      route.target,
+      'python3',
+      '-'
+    ]
+  }
+
+  if (!isValidSshTarget(route.target)) {
+    throw new Error(`Unsafe SSH target rejected: ${route.target}`)
+  }
+  return [...baseOpts, '--', route.target, 'python3', '-']
+}
+
+export function sanitizeErrorText(raw: string): string {
+  return raw
+    .replace(/(?:Bearer|Token|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '[redacted]')
+    .replace(/(?:cookie|authorization|x-api-key|password|secret)\s*[:=]\s*[^\s;,'"]+/gi, '[redacted]')
+    .replace(/[\r\n]+/g, ' ')
+    .trim()
+    .slice(0, 260)
+}
+
+/**
+ * Pure Python 3 stdlib loopback HTTP probe piped over SSH.
+ * Strictly bypasses proxy environment variables via ProxyHandler({}).
+ * Never sends or echoes cookies, tokens, or authorization headers.
+ */
+export function buildRemotePythonProbeScript(requestUrl: string, timeoutSec: number): string {
+  if (!isValidLoopbackHttpUrl(requestUrl)) {
+    throw new Error('Unsafe non-loopback request URL rejected')
+  }
+  const safeTimeout = clampInteger(timeoutSec, 12, 3, 60)
+  const cfgJson = JSON.stringify({
+    url: requestUrl,
+    timeout: safeTimeout
+  })
+
+  return [
+    'import json, sys, urllib.error, urllib.request',
+    'from urllib.parse import urlsplit',
+    '',
+    `CFG = json.loads(${JSON.stringify(cfgJson)})`,
+    '',
+    'def is_loopback(raw_url):',
+    '    try:',
+    '        p = urlsplit(str(raw_url))',
+    '    except Exception:',
+    '        return False',
+    '    if p.scheme != "http" or p.username or p.password:',
+    '        return False',
+    '    host = (p.hostname or "").lower()',
+    '    return host in ("127.0.0.1", "localhost", "::1")',
+    '',
+    'def emit(obj):',
+    '    sys.stdout.write(json.dumps(obj, ensure_ascii=False))',
+    '    sys.stdout.flush()',
+    '',
+    'url = CFG.get("url", "")',
+    'timeout = max(3, min(60, int(CFG.get("timeout", 12))))',
+    'if not is_loopback(url):',
+    '    emit({"ok": False, "status": 0, "kind": "api_error", "message": "Rejected non-loopback API URL"})',
+    '    sys.exit(0)',
+    '',
+    'opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))',
+    'req = urllib.request.Request(',
+    '    url,',
+    '    method="GET",',
+    '    headers={"Accept": "application/json", "User-Agent": "orca-rsi-experiments-board/0.1.0"},',
+    ')',
+    '',
+    'try:',
+    '    with opener.open(req, timeout=timeout) as resp:',
+    '        status = int(getattr(resp, "status", 200) or 200)',
+    '        raw = resp.read(8 * 1024 * 1024)',
+    '    text = raw.decode("utf-8", errors="replace")',
+    '    payload = json.loads(text)',
+    '    if not isinstance(payload, dict):',
+    '        emit({"ok": False, "status": status, "kind": "api_error", "message": "Unexpected non-object JSON payload"})',
+    '    else:',
+    '        emit({"ok": True, "status": status, "payload": payload})',
+    'except urllib.error.HTTPError as exc:',
+    '    code = int(getattr(exc, "code", 0) or 0)',
+    '    if code in (401, 404):',
+    '        emit({',
+    '            "ok": False,',
+    '            "status": code,',
+    '            "kind": "api_not_ready",',
+    '            "message": f"HTTP {code}: /api/rsi-experiments 尚未上线或尚未开放免鉴权只读端点（等待 kaggle_dashboard 更新）。",',
+    '        })',
+    '    else:',
+    '        reason = str(getattr(exc, "reason", "HTTP error") or "HTTP error")[:120]',
+    '        emit({',
+    '            "ok": False,',
+    '            "status": code,',
+    '            "kind": "api_error",',
+    '            "message": f"HTTP {code}: {reason}",',
+    '        })',
+    'except urllib.error.URLError as exc:',
+    '    reason = str(getattr(exc, "reason", exc) or "Connection error")[:160]',
+    '    emit({"ok": False, "status": 0, "kind": "api_error", "message": f"Loopback API unreachable: {reason}"})',
+    'except (ValueError, json.JSONDecodeError):',
+    '    emit({"ok": False, "status": 200, "kind": "api_error", "message": "Invalid JSON returned by /api/rsi-experiments"})',
+    'except Exception as exc:',
+    '    emit({"ok": False, "status": 0, "kind": "api_error", "message": f"Probe error: {type(exc).__name__}"})',
+    ''
+  ].join('\n')
+}
+
+export const defaultExecRunner: CommandExecFn = (file, args, options) => {
+  return new Promise((resolve, reject) => {
+    const child: ChildProcess = spawn(file, args, {
+      env: options.env,
+      stdio: ['pipe', 'pipe', 'pipe']
+    })
+
+    const stdoutChunks: Buffer[] = []
+    const stderrChunks: Buffer[] = []
+    let stdoutLen = 0
+    let stderrLen = 0
+    let settled = false
+
+    const maxBuffer = options.maxBuffer || DEFAULT_MAX_BUFFER
+    const timeoutMs = Math.max(1000, options.timeout || 15000)
+
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      try {
+        child.kill('SIGKILL')
+      } catch {
+        // ignore kill error
+      }
+      reject(new Error(`Command timed out after ${Math.round(timeoutMs / 1000)}s`))
+    }, timeoutMs)
+
+    const finish = (err: Error | null) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8')
+      const stderr = Buffer.concat(stderrChunks).toString('utf8')
+      if (err) {
+        reject(err)
+      } else {
+        resolve({ stdout, stderr })
+      }
+    }
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdoutLen += chunk.length
+      if (stdoutLen > maxBuffer) {
+        try {
+          child.kill('SIGKILL')
+        } catch {
+          // ignore
+        }
+        finish(new Error(`Command stdout exceeded ${maxBuffer} bytes`))
+        return
+      }
+      stdoutChunks.push(chunk)
+    })
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderrLen += chunk.length
+      if (stderrLen <= maxBuffer) {
+        stderrChunks.push(chunk)
+      }
+    })
+
+    child.on('error', (err: unknown) => {
+      finish(err instanceof Error ? err : new Error(String(err)))
+    })
+
+    child.on('close', (code: number | null) => {
+      if (code === 0) {
+        finish(null)
+      } else {
+        const stderr = Buffer.concat(stderrChunks).toString('utf8').trim()
+        finish(new Error(sanitizeErrorText(stderr || `Process exited with code ${code}`)))
+      }
+    })
+
+    if (options.input !== undefined && child.stdin) {
+      child.stdin.on('error', () => {
+        // ignore EPIPE if remote closes early
+      })
+      child.stdin.end(options.input, 'utf8')
+    } else {
+      child.stdin?.end()
+    }
+  })
+}
+
+function asNonNegInt(raw: unknown, fallback = 0): number {
+  const n = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw) : NaN
+  return Number.isFinite(n) && n >= 0 ? Math.round(n) : fallback
+}
+
+function asNullableNumber(raw: unknown): number | null {
+  if (raw === null || raw === undefined || raw === '') return null
+  const n = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw) : NaN
+  return Number.isFinite(n) ? n : null
+}
+
+function asNullableString(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  return trimmed ? trimmed : null
+}
+
+function asStringArray(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (typeof item !== 'string') continue
+    const t = item.trim()
+    if (!t || seen.has(t)) continue
+    seen.add(t)
+    out.push(t)
+  }
+  return out
+}
+
+function asNumberRecord(raw: unknown): Record<string, number> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const out: Record<string, number> = {}
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const key = k.trim()
+    if (!key) continue
+    const n = asNullableNumber(v)
+    if (n !== null) {
+      out[key] = n
+    }
+  }
+  return out
+}
+
+function asDirection(raw: unknown): MetricDirection {
+  return typeof raw === 'string' && raw.trim().toLowerCase() === 'minimize'
+    ? 'minimize'
+    : 'maximize'
+}
+
+export function normalizeExperimentDetails(raw: unknown): RsiExperimentDetails {
+  const obj = raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? (raw as Record<string, unknown>)
+    : {}
+
+  let syncedToMain = Boolean(obj.synced_to_main)
+  if (!syncedToMain) {
+    for (const [key, val] of Object.entries(obj)) {
+      if (key.startsWith('synced_to_') && Boolean(val)) {
+        syncedToMain = true
+        break
+      }
+    }
+  }
+
+  return {
+    description: asNullableString(obj.description),
+    notes_excerpt: asNullableString(obj.notes_excerpt),
+    hypothesis: asNullableString(obj.hypothesis),
+    failure_reason: asNullableString(obj.failure_reason),
+    ensemble_weights: asNumberRecord(obj.ensemble_weights),
+    hardware: asNullableString(obj.hardware),
+    commit_id: asNullableString(obj.commit_id),
+    synced_to_main: syncedToMain
+  }
+}
+
+export function normalizeExperiment(raw: unknown, index: number): RsiExperiment | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const obj = raw as Record<string, unknown>
+
+  const competition = asNullableString(obj.competition) || 'unknown'
+  const competitionTitle = asNullableString(obj.competition_title) || competition
+  const submissionRef = asNullableString(obj.submission_ref)
+  const runId = asNullableString(obj.run_id)
+  const id =
+    asNullableString(obj.id) ||
+    (submissionRef ? `sub:${submissionRef}` : runId ? `run:${runId}` : `exp:${index}`)
+
+  const publicScore = asNullableNumber(obj.public_score)
+  const privateScore = asNullableNumber(obj.private_score)
+  const status = asNullableString(obj.status) || (publicScore !== null ? 'complete' : 'local')
+  const sourceType = asNullableString(obj.source_type) || 'local_experiment'
+  const hasSubmission =
+    sourceType === 'manifest_submission' ||
+    Boolean(submissionRef) ||
+    publicScore !== null ||
+    privateScore !== null
+
+  const accountRole = asNullableString(obj.account_role) || 'test'
+  const accountLabel =
+    asNullableString(obj.account_label) || (accountRole === 'main' ? '主号' : '测试号')
+
+  return {
+    id,
+    timestamp: asNullableString(obj.timestamp),
+    competition,
+    competition_title: competitionTitle,
+    metric: asNullableString(obj.metric),
+    direction: asDirection(obj.direction),
+    account: asNullableString(obj.account),
+    account_role: accountRole,
+    account_label: accountLabel,
+    source_type: sourceType,
+    run_id: runId,
+    submission_ref: submissionRef,
+    title: asNullableString(obj.title) || runId || id,
+    method_summary: asNullableString(obj.method_summary),
+    model_families: asStringArray(obj.model_families),
+    optimization_tags: asStringArray(obj.optimization_tags),
+    cv_score: asNullableNumber(obj.cv_score),
+    cv_scheme: asNullableString(obj.cv_scheme),
+    public_score: publicScore,
+    private_score: privateScore,
+    open_sota_score: asNullableNumber(obj.open_sota_score),
+    delta_open_sota: asNullableNumber(obj.delta_open_sota),
+    sota_verdict: normalizeSotaVerdict(obj.sota_verdict, status, hasSubmission),
+    rank: asNullableNumber(obj.rank),
+    total_teams: asNullableNumber(obj.total_teams),
+    status,
+    is_opensota_derived: Boolean(obj.is_opensota_derived),
+    oof_exists: Boolean(obj.oof_exists),
+    pred_exists: Boolean(obj.pred_exists),
+    brain_model: asNullableString(obj.brain_model),
+    worker_model: asNullableString(obj.worker_model),
+    harness_id: asNullableString(obj.harness_id),
+    details: normalizeExperimentDetails(obj.details)
+  }
+}
+
+export function normalizeRsiPayload(rawPayload: unknown): {
+  ok: true
+  schemaVersion: number
+  generatedAt: string | null
+  sources: RsiSources
+  accounts: RsiAccount[]
+  competitions: RsiCompetition[]
+  summary: RsiSummary
+  experiments: RsiExperiment[]
+} | {
+  ok: false
+  message: string
+} {
+  if (!rawPayload || typeof rawPayload !== 'object' || Array.isArray(rawPayload)) {
+    return { ok: false, message: 'Invalid RSI payload: expected JSON object' }
+  }
+  const obj = rawPayload as Record<string, unknown>
+  const schemaVersion = typeof obj.schema_version === 'number' ? obj.schema_version : NaN
+  if (schemaVersion !== SUPPORTED_SCHEMA_VERSION) {
+    return {
+      ok: false,
+      message: `Unsupported schema_version=${String(obj.schema_version)} (expected ${SUPPORTED_SCHEMA_VERSION})`
+    }
+  }
+
+  const rawSources =
+    obj.sources && typeof obj.sources === 'object' && !Array.isArray(obj.sources)
+      ? (obj.sources as Record<string, unknown>)
+      : {}
+  const sources: RsiSources = {
+    manifest_rows: asNonNegInt(rawSources.manifest_rows),
+    ledger_rows: asNonNegInt(rawSources.ledger_rows),
+    ledger_parse_warnings: asNonNegInt(rawSources.ledger_parse_warnings),
+    runs_scanned: asNonNegInt(rawSources.runs_scanned),
+    db_available: Boolean(rawSources.db_available)
+  }
+
+  const accounts: RsiAccount[] = Array.isArray(obj.accounts)
+    ? obj.accounts
+        .map((item) => {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) return null
+          const a = item as Record<string, unknown>
+          const username = asNullableString(a.username)
+          if (!username) return null
+          const role = asNullableString(a.role) || 'test'
+          const label = asNullableString(a.label) || (role === 'main' ? '主号' : '测试号')
+          return {
+            username,
+            role,
+            label,
+            count: asNonNegInt(a.count)
+          }
+        })
+        .filter((a): a is RsiAccount => a !== null)
+    : []
+
+  const competitions: RsiCompetition[] = Array.isArray(obj.competitions)
+    ? obj.competitions
+        .map((item) => {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) return null
+          const c = item as Record<string, unknown>
+          const slug = asNullableString(c.slug)
+          if (!slug) return null
+          return {
+            slug,
+            title: asNullableString(c.title) || slug,
+            metric: asNullableString(c.metric) || '',
+            direction: asDirection(c.direction),
+            open_sota_score: asNullableNumber(c.open_sota_score),
+            main_best_score: asNullableNumber(c.main_best_score),
+            all_own_best_score: asNullableNumber(c.all_own_best_score),
+            all_own_best_account: asNullableString(c.all_own_best_account),
+            count: asNonNegInt(c.count),
+            submitted_count: asNonNegInt(c.submitted_count),
+            pending_count: asNonNegInt(c.pending_count)
+          }
+        })
+        .filter((c): c is RsiCompetition => c !== null)
+    : []
+
+  const experiments: RsiExperiment[] = Array.isArray(obj.experiments)
+    ? obj.experiments
+        .map((item, idx) => normalizeExperiment(item, idx))
+        .filter((e): e is RsiExperiment => e !== null)
+    : []
+
+  const rawSummary =
+    obj.summary && typeof obj.summary === 'object' && !Array.isArray(obj.summary)
+      ? (obj.summary as Record<string, unknown>)
+      : {}
+
+  const summary: RsiSummary = {
+    total: asNonNegInt(rawSummary.total, experiments.length),
+    submitted: asNonNegInt(rawSummary.submitted),
+    pending: asNonNegInt(rawSummary.pending),
+    local_only: asNonNegInt(rawSummary.local_only),
+    beats_opensota: asNonNegInt(rawSummary.beats_opensota),
+    pure_rsi_runs: asNonNegInt(rawSummary.pure_rsi_runs),
+    by_account: asNumberRecord(rawSummary.by_account),
+    by_source: asNumberRecord(rawSummary.by_source)
+  }
+
+  return {
+    ok: true,
+    schemaVersion,
+    generatedAt: asNullableString(obj.generated_at),
+    sources,
+    accounts,
+    competitions,
+    summary,
+    experiments
+  }
+}
+
+export function measureSnapshotBytes(snapshot: RsiBoardSnapshot): number {
+  return Buffer.byteLength(JSON.stringify(snapshot), 'utf8')
+}
+
+function truncateStr(val: string | null, maxLen: number): string | null {
+  if (!val || val.length <= maxLen) return val
+  return `${val.slice(0, Math.max(1, maxLen - 1))}…`
+}
+
+function trimDetailsStrings(experiments: RsiExperiment[], maxLen: number): RsiExperiment[] {
+  return experiments.map((exp) => ({
+    ...exp,
+    details: {
+      ...exp.details,
+      description: truncateStr(exp.details.description, maxLen),
+      notes_excerpt: truncateStr(exp.details.notes_excerpt, maxLen),
+      hypothesis: truncateStr(exp.details.hypothesis, maxLen),
+      failure_reason: truncateStr(exp.details.failure_reason, maxLen)
+    }
+  }))
+}
+
+function capEnsembleAndTags(experiments: RsiExperiment[]): RsiExperiment[] {
+  return experiments.map((exp) => {
+    const entries = Object.entries(exp.details.ensemble_weights).sort(
+      (a, b) => Math.abs(b[1]) - Math.abs(a[1])
+    )
+    const topWeights: Record<string, number> = {}
+    for (const [k, v] of entries.slice(0, 6)) {
+      topWeights[k] = v
+    }
+    return {
+      ...exp,
+      method_summary: truncateStr(exp.method_summary, 180),
+      model_families: exp.model_families.slice(0, 6),
+      optimization_tags: exp.optimization_tags.slice(0, 6),
+      details: {
+        ...exp.details,
+        ensemble_weights: topWeights
+      }
+    }
+  })
+}
+
+function stripDetailsForExtremeBudget(experiments: RsiExperiment[]): RsiExperiment[] {
+  return experiments.map((exp) => ({
+    ...exp,
+    method_summary: truncateStr(exp.method_summary, 96),
+    model_families: exp.model_families.slice(0, 3),
+    optimization_tags: exp.optimization_tags.slice(0, 3),
+    details: {
+      description: null,
+      notes_excerpt: null,
+      hypothesis: null,
+      failure_reason: truncateStr(exp.details.failure_reason, 80),
+      ensemble_weights: {},
+      hardware: exp.details.hardware,
+      commit_id: exp.details.commit_id,
+      synced_to_main: exp.details.synced_to_main
+    }
+  }))
+}
+
+function isPendingRow(exp: RsiExperiment): boolean {
+  return exp.status.toLowerCase() === 'pending' || exp.sota_verdict === 'pending'
+}
+
+function sortTimestampDesc(a: RsiExperiment, b: RsiExperiment): number {
+  const ta = a.timestamp ? Date.parse(a.timestamp) : NaN
+  const tb = b.timestamp ? Date.parse(b.timestamp) : NaN
+  const aValid = Number.isFinite(ta)
+  const bValid = Number.isFinite(tb)
+  if (aValid && bValid && ta !== tb) return tb - ta
+  if (aValid && !bValid) return -1
+  if (!aValid && bValid) return 1
+  return 0
+}
+
+/**
+ * Progressively trims an RsiBoardSnapshot so its UTF-8 JSON representation stays
+ * strictly under maxBytes (default 196 KiB < 200 KiB), preserving all pending
+ * experiments and newest rows first.
+ */
+export function enforceSnapshotPayloadBudget(
+  snapshot: RsiBoardSnapshot,
+  maxBytes: number = MAX_SNAPSHOT_BYTES
+): RsiBoardSnapshot {
+  const totalCount = snapshot.experiments.length
+
+  const finalize = (candidate: RsiBoardSnapshot, truncated: boolean): RsiBoardSnapshot => {
+    const withPlaceholder: RsiBoardSnapshot = {
+      ...candidate,
+      budget: {
+        bytes: 0,
+        maxBytes,
+        truncated,
+        returnedCount: candidate.experiments.length,
+        totalCount
+      }
+    }
+    const bytes = measureSnapshotBytes(withPlaceholder)
+    const out: RsiBoardSnapshot = {
+      ...withPlaceholder,
+      budget: {
+        ...withPlaceholder.budget,
+        bytes
+      }
+    }
+    const finalBytes = measureSnapshotBytes(out)
+    out.budget.bytes = finalBytes
+    return out
+  }
+
+  let current = finalize(snapshot, false)
+  if (current.budget.bytes <= maxBytes) {
+    return current
+  }
+
+  // Step 1a: Trim long detail strings to 240 chars
+  current = finalize(
+    { ...snapshot, experiments: trimDetailsStrings(snapshot.experiments, 240) },
+    true
+  )
+  if (current.budget.bytes <= maxBytes) {
+    return current
+  }
+
+  // Step 1b: Trim long detail strings to 120 chars
+  current = finalize(
+    { ...snapshot, experiments: trimDetailsStrings(snapshot.experiments, 120) },
+    true
+  )
+  if (current.budget.bytes <= maxBytes) {
+    return current
+  }
+
+  // Step 2: Cap ensemble_weights (top 6) and model_families / optimization_tags (6)
+  const cappedExperiments = capEnsembleAndTags(current.experiments)
+  current = finalize({ ...snapshot, experiments: cappedExperiments }, true)
+  if (current.budget.bytes <= maxBytes) {
+    return current
+  }
+
+  // Step 3: Slice experiments preserving all pending rows + newest non-pending rows
+  const pendingRows: RsiExperiment[] = []
+  const otherRows: RsiExperiment[] = []
+  for (const exp of cappedExperiments) {
+    if (isPendingRow(exp)) {
+      pendingRows.push(exp)
+    } else {
+      otherRows.push(exp)
+    }
+  }
+  pendingRows.sort(sortTimestampDesc)
+  otherRows.sort(sortTimestampDesc)
+
+  const ordered = [...pendingRows, ...otherRows]
+  const pickSlice = (source: RsiExperiment[], count: number): RsiBoardSnapshot => {
+    const kept = source.slice(0, count)
+    // Preserve chronological order of kept items (newest first)
+    kept.sort(sortTimestampDesc)
+    return finalize({ ...snapshot, experiments: kept }, true)
+  }
+
+  // Binary search maximum count that fits within maxBytes
+  let lo = 0
+  let hi = ordered.length
+  let best: RsiBoardSnapshot | null = null
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2)
+    const candidate = pickSlice(ordered, mid)
+    if (candidate.budget.bytes <= maxBytes) {
+      best = candidate
+      lo = mid + 1
+    } else {
+      hi = mid - 1
+    }
+  }
+
+  // If even pending rows didn't all fit, retry after stripping heavy details
+  if (!best || best.experiments.length < pendingRows.length) {
+    const stripped = stripDetailsForExtremeBudget(ordered)
+    lo = 0
+    hi = stripped.length
+    let strippedBest: RsiBoardSnapshot | null = null
+    while (lo <= hi) {
+      const mid = Math.floor((lo + hi) / 2)
+      const candidate = pickSlice(stripped, mid)
+      if (candidate.budget.bytes <= maxBytes) {
+        strippedBest = candidate
+        lo = mid + 1
+      } else {
+        hi = mid - 1
+      }
+    }
+    if (
+      strippedBest &&
+      (!best || strippedBest.experiments.length > best.experiments.length)
+    ) {
+      best = strippedBest
+    }
+  }
+
+  return best ?? finalize({ ...snapshot, experiments: [] }, true)
+}
+
+export function createEmptySnapshot(
+  settings: PluginSettings,
+  health: RsiBoardSnapshot['health'],
+  fetchedAt: string,
+  connectedVia: string | null = null
+): RsiBoardSnapshot {
+  return enforceSnapshotPayloadBudget({
+    ok: false,
+    stale: false,
+    schemaVersion: SUPPORTED_SCHEMA_VERSION,
+    generatedAt: null,
+    fetchedAt,
+    connectedVia,
+    apiUrl: settings.apiUrl,
+    webUrl: settings.webUrl,
+    ownOnly: settings.defaultOwnOnly,
+    limit: settings.limit,
+    refreshIntervalSec: settings.refreshIntervalSec,
+    health,
+    error: health.message,
+    sources: {
+      manifest_rows: 0,
+      ledger_rows: 0,
+      ledger_parse_warnings: 0,
+      runs_scanned: 0,
+      db_available: false
+    },
+    accounts: [],
+    competitions: [],
+    summary: {
+      total: 0,
+      submitted: 0,
+      pending: 0,
+      local_only: 0,
+      beats_opensota: 0,
+      pure_rsi_runs: 0,
+      by_account: {},
+      by_source: {}
+    },
+    experiments: [],
+    budget: {
+      bytes: 0,
+      maxBytes: MAX_SNAPSHOT_BYTES,
+      truncated: false,
+      returnedCount: 0,
+      totalCount: 0
+    }
+  })
+}
+
+export async function collectRsiSnapshot(
+  settings: PluginSettings,
+  runner: CommandExecFn = defaultExecRunner,
+  nowMs: number = Date.now()
+): Promise<RsiBoardSnapshot> {
+  const fetchedAt = new Date(nowMs).toISOString()
+
+  if (!isValidLoopbackHttpUrl(settings.apiUrl)) {
+    return createEmptySnapshot(
+      settings,
+      {
+        state: 'api_error',
+        httpStatus: null,
+        message: 'apiUrl 仅允许远端本机回环地址（http://127.0.0.1 / localhost / [::1]）'
+      },
+      fetchedAt
+    )
+  }
+
+  const routes = parseSshRoutes(settings.sshHost)
+  if (routes.length === 0) {
+    return createEmptySnapshot(
+      settings,
+      {
+        state: 'ssh_error',
+        httpStatus: null,
+        message: 'sshHost 配置为空或包含非法 SSH 主机别名'
+      },
+      fetchedAt
+    )
+  }
+
+  const requestUrl = buildApiRequestUrl(settings.apiUrl, {
+    ownOnly: settings.defaultOwnOnly,
+    limit: settings.limit
+  })
+  const script = buildRemotePythonProbeScript(requestUrl, settings.sshTimeoutSec)
+  const env = buildExecEnv()
+  const sshErrors: string[] = []
+
+  for (const route of routes) {
+    let stdout = ''
+    try {
+      const args = buildSshArgs(route, settings.sshTimeoutSec)
+      const res = await runner('ssh', args, {
+        timeout: (settings.sshTimeoutSec + 6) * 1000,
+        maxBuffer: DEFAULT_MAX_BUFFER,
+        env,
+        input: script
+      })
+      stdout = res.stdout.trim()
+    } catch (err) {
+      const msg = sanitizeErrorText(err instanceof Error ? err.message : String(err))
+      sshErrors.push(`${route.display}: ${msg}`)
+      continue
+    }
+
+    let envelope: {
+      ok?: boolean
+      status?: number
+      kind?: string
+      message?: string
+      payload?: unknown
+    }
+    try {
+      envelope = JSON.parse(stdout) as typeof envelope
+    } catch {
+      return createEmptySnapshot(
+        settings,
+        {
+          state: 'api_error',
+          httpStatus: null,
+          message: `远端探针返回非 JSON 响应（via ${route.display}）`
+        },
+        fetchedAt,
+        route.display
+      )
+    }
+
+    if (!envelope.ok) {
+      const httpStatus = typeof envelope.status === 'number' && envelope.status > 0 ? envelope.status : null
+      const kind = envelope.kind === 'api_not_ready' ? 'api_not_ready' : 'api_error'
+      const message = sanitizeErrorText(
+        envelope.message ||
+          (kind === 'api_not_ready'
+            ? '/api/rsi-experiments 尚未上线'
+            : '远端 /api/rsi-experiments 探针返回异常')
+      )
+      return createEmptySnapshot(
+        settings,
+        {
+          state: kind,
+          httpStatus,
+          message
+        },
+        fetchedAt,
+        route.display
+      )
+    }
+
+    const normalized = normalizeRsiPayload(envelope.payload)
+    if (!normalized.ok) {
+      return createEmptySnapshot(
+        settings,
+        {
+          state: 'api_error',
+          httpStatus: typeof envelope.status === 'number' ? envelope.status : 200,
+          message: sanitizeErrorText(normalized.message)
+        },
+        fetchedAt,
+        route.display
+      )
+    }
+
+    const rawSnapshot: RsiBoardSnapshot = {
+      ok: true,
+      stale: false,
+      schemaVersion: normalized.schemaVersion,
+      generatedAt: normalized.generatedAt,
+      fetchedAt,
+      connectedVia: route.display,
+      apiUrl: settings.apiUrl,
+      webUrl: settings.webUrl,
+      ownOnly: settings.defaultOwnOnly,
+      limit: settings.limit,
+      refreshIntervalSec: settings.refreshIntervalSec,
+      health: {
+        state: 'ok',
+        httpStatus: typeof envelope.status === 'number' ? envelope.status : 200,
+        message: null
+      },
+      error: null,
+      sources: normalized.sources,
+      accounts: normalized.accounts,
+      competitions: normalized.competitions,
+      summary: normalized.summary,
+      experiments: normalized.experiments,
+      budget: {
+        bytes: 0,
+        maxBytes: MAX_SNAPSHOT_BYTES,
+        truncated: false,
+        returnedCount: normalized.experiments.length,
+        totalCount: normalized.experiments.length
+      }
+    }
+
+    return enforceSnapshotPayloadBudget(rawSnapshot, MAX_SNAPSHOT_BYTES)
+  }
+
+  return createEmptySnapshot(
+    settings,
+    {
+      state: 'ssh_error',
+      httpStatus: null,
+      message: `所有 SSH 路由不可达：${sshErrors.join(' | ') || '连接失败'}`
+    },
+    fetchedAt
+  )
+}
