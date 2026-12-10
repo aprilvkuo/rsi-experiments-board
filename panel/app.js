@@ -1,9 +1,12 @@
 ;(function () {
   'use strict'
 
-  const REQUEST_TIMEOUT_MS = 20000
+  const REQUEST_TIMEOUT_MS = 45000
   const FILTER_SYNC_DEBOUNCE_MS = 200
   const PREFS_STORAGE_KEY = 'rsi_board_ui_prefs_v1'
+  const SNAPSHOT_STORAGE_KEY = 'rsi_board_snapshot_cache_v1'
+  const SNAPSHOT_STORAGE_VERSION = 1
+  const MAX_CACHED_SNAPSHOT_CHARS = 260000
   const PAGE_STEP = 40
   const COMP_PAGE_STEP = 12
 
@@ -81,6 +84,53 @@
       )
     } catch {
       // ignore storage errors
+    }
+  }
+
+  function loadCachedSnapshot(storage) {
+    const store = storage || (typeof localStorage !== 'undefined' ? localStorage : null)
+    if (!store) return null
+    try {
+      const raw = store.getItem(SNAPSHOT_STORAGE_KEY)
+      if (!raw || raw.length > MAX_CACHED_SNAPSHOT_CHARS) return null
+      const parsed = JSON.parse(raw)
+      if (!parsed || typeof parsed !== 'object' || parsed.version !== SNAPSHOT_STORAGE_VERSION) {
+        return null
+      }
+      const snap = parsed.snapshot
+      if (
+        !snap ||
+        typeof snap !== 'object' ||
+        !Array.isArray(snap.experiments) ||
+        !snap.summary ||
+        typeof snap.summary !== 'object' ||
+        !snap.health ||
+        typeof snap.health !== 'object'
+      ) {
+        return null
+      }
+      return snap
+    } catch {
+      return null
+    }
+  }
+
+  function saveCachedSnapshot(snapshot, storage) {
+    const store = storage || (typeof localStorage !== 'undefined' ? localStorage : null)
+    if (!store || !snapshot || typeof snapshot !== 'object') return false
+    if (!snapshot.ok || !Array.isArray(snapshot.experiments)) return false
+    try {
+      const serialized = JSON.stringify({
+        version: SNAPSHOT_STORAGE_VERSION,
+        savedAt: Date.now(),
+        snapshot
+      })
+      if (serialized.length > MAX_CACHED_SNAPSHOT_CHARS) return false
+      store.setItem(SNAPSHOT_STORAGE_KEY, serialized)
+      return true
+    } catch {
+      // ignore storage quota / serialization errors
+      return false
     }
   }
 
@@ -1886,8 +1936,9 @@
     if (!root) return
 
     const initialPrefs = loadPrefs()
+    const initialSnapshot = loadCachedSnapshot()
     const state = {
-      snapshot: null,
+      snapshot: initialSnapshot,
       loading: false,
       error: null,
       competition: initialPrefs.competition,
@@ -1903,6 +1954,7 @@
       dockerCollapsed: true,
       activeDockerContainer: null,
       filterSyncTimer: null,
+      filtersHydrated: false,
       hasSyncedInitialFilters: false,
       lastSyncedFilterJson: '',
       watchdogTimer: null
@@ -2019,11 +2071,14 @@
         )
         if (snap && typeof snap === 'object') {
           state.snapshot = snap
+          if (snap.ok) {
+            saveCachedSnapshot(snap)
+          }
           state.error = snap.ok ? null : snap.error || (snap.health && snap.health.message) || null
           if (document.visibilityState !== 'hidden') {
             scheduleWatchdog(snap.refreshIntervalSec)
           }
-          if (!state.hasSyncedInitialFilters) {
+          if (state.filtersHydrated && !state.hasSyncedInitialFilters) {
             state.hasSyncedInitialFilters = true
             syncFiltersToWorker(true, true)
           }
@@ -2229,11 +2284,14 @@
       window.orca.plugin.on('rsi.updated', (snap) => {
         if (!snap || typeof snap !== 'object') return
         state.snapshot = snap
+        if (snap.ok) {
+          saveCachedSnapshot(snap)
+        }
         state.error = snap.ok ? null : snap.error || (snap.health && snap.health.message) || null
         if (document.visibilityState !== 'hidden') {
           scheduleWatchdog(snap.refreshIntervalSec)
         }
-        if (!state.hasSyncedInitialFilters) {
+        if (state.filtersHydrated && !state.hasSyncedInitialFilters) {
           state.hasSyncedInitialFilters = true
           syncFiltersToWorker(true, true)
         }
@@ -2249,6 +2307,7 @@
 
     async function hydratePersistedFilters() {
       if (!window.orca || !window.orca.plugin || typeof window.orca.plugin.request !== 'function') {
+        state.filtersHydrated = true
         return
       }
       try {
@@ -2270,20 +2329,34 @@
           state.hasSyncedInitialFilters = true
           state.lastSyncedFilterJson = JSON.stringify(buildFilterSyncPayload(state))
           persistPrefs()
+          render()
         }
       } catch {
         // fallback cleanly to localStorage prefs
+      } finally {
+        state.filtersHydrated = true
       }
     }
 
-    void hydratePersistedFilters().finally(() => {
-      void fetchSnapshot(false)
+    if (state.snapshot) {
+      render()
+    }
+
+    void Promise.all([hydratePersistedFilters(), fetchSnapshot(false)]).then(() => {
+      if (!state.hasSyncedInitialFilters) {
+        state.hasSyncedInitialFilters = true
+        syncFiltersToWorker(true, true)
+      }
+      render()
     })
   }
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
       PREFS_STORAGE_KEY,
+      SNAPSHOT_STORAGE_KEY,
+      SNAPSHOT_STORAGE_VERSION,
+      MAX_CACHED_SNAPSHOT_CHARS,
       DEFAULT_FILTERS,
       PAGE_STEP,
       COMP_PAGE_STEP,
@@ -2292,6 +2365,8 @@
       normalizeViewMode,
       loadPrefs,
       savePrefs,
+      loadCachedSnapshot,
+      saveCachedSnapshot,
       formatCompactScore,
       formatSignedDelta,
       getVerdictMeta,

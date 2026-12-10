@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process'
+import { chmodSync, mkdirSync } from 'node:fs'
 import {
   clampInteger,
   computeCompetitionAccountBests,
@@ -38,6 +39,10 @@ export type CommandExecFn = (
 
 export const MAX_SNAPSHOT_BYTES = 196 * 1024 // Strictly below 200 KiB (204,800 bytes)
 export const SUPPORTED_SCHEMA_VERSION = 1
+export const PRIMARY_SSH_CONNECT_TIMEOUT_SEC = 6
+export const FALLBACK_SSH_CONNECT_TIMEOUT_SEC = 4
+export const MIN_HTTP_READ_TIMEOUT_SEC = 35
+export const MIN_SSH_PROCESS_TIMEOUT_SEC = 42
 
 const DEFAULT_MAX_BUFFER = 8 * 1024 * 1024
 const SSH_TARGET_RE = /^[A-Za-z0-9._-]+(?:@[A-Za-z0-9._-]+)?$/
@@ -134,9 +139,61 @@ export function buildExecEnv(): Record<string, string | undefined> {
   }
 }
 
-export function buildSshArgs(route: SshRoute, sshTimeoutSec: number): string[] {
-  const connectTimeout = clampInteger(sshTimeoutSec, 12, 3, 60)
-  const baseOpts = [
+export function getSharedControlMasterDir(): string {
+  const uid = typeof process.getuid === 'function' ? process.getuid() : 'default'
+  return `/tmp/orca-ssh-cm-${uid}`
+}
+
+export function ensureSharedControlMasterDir(dir: string = getSharedControlMasterDir()): string {
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    chmodSync(dir, 0o700)
+  } catch {
+    // best-effort; ssh falls back cleanly if socket directory is unavailable
+  }
+  return dir
+}
+
+export function resolveRouteConnectTimeoutSec(sshTimeoutSec: number, routeIndex: number): number {
+  const clamped = clampInteger(sshTimeoutSec, 12, 3, 60)
+  const cap = routeIndex > 0 ? FALLBACK_SSH_CONNECT_TIMEOUT_SEC : PRIMARY_SSH_CONNECT_TIMEOUT_SEC
+  return Math.min(clamped, cap)
+}
+
+export function resolveProbeTimeouts(sshTimeoutSec: number): {
+  httpReadTimeoutSec: number
+  sshProcessTimeoutMs: number
+} {
+  const configured = clampInteger(sshTimeoutSec, 12, 3, 60)
+  const httpReadTimeoutSec = Math.max(configured, MIN_HTTP_READ_TIMEOUT_SEC)
+  const sshProcessTimeoutSec = Math.max(httpReadTimeoutSec + 7, MIN_SSH_PROCESS_TIMEOUT_SEC)
+  return {
+    httpReadTimeoutSec,
+    sshProcessTimeoutMs: sshProcessTimeoutSec * 1000
+  }
+}
+
+export interface BuildSshArgsOptions {
+  routeIndex?: number
+  isFallback?: boolean
+  controlDir?: string
+}
+
+export function buildSshArgs(
+  route: SshRoute,
+  sshTimeoutSec: number,
+  options: BuildSshArgsOptions = {}
+): string[] {
+  const routeIndex =
+    typeof options.routeIndex === 'number'
+      ? options.routeIndex
+      : options.isFallback
+        ? 1
+        : 0
+  const connectTimeout = resolveRouteConnectTimeoutSec(sshTimeoutSec, routeIndex)
+  const cmDir = ensureSharedControlMasterDir(options.controlDir)
+
+  const commonOpts = [
     '-T',
     '-o',
     'BatchMode=yes',
@@ -145,9 +202,29 @@ export function buildSshArgs(route: SshRoute, sshTimeoutSec: number): string[] {
     '-o',
     'StrictHostKeyChecking=accept-new',
     '-o',
-    'ServerAliveInterval=4',
+    'ServerAliveInterval=15',
     '-o',
-    'ServerAliveCountMax=2'
+    'ServerAliveCountMax=3'
+  ]
+
+  const localOpts = [
+    '-T',
+    '-o',
+    'BatchMode=yes',
+    '-o',
+    `ConnectTimeout=${connectTimeout}`,
+    '-o',
+    'StrictHostKeyChecking=accept-new',
+    '-o',
+    'ControlMaster=auto',
+    '-o',
+    `ControlPath=${cmDir}/%C`,
+    '-o',
+    'ControlPersist=300',
+    '-o',
+    'ServerAliveInterval=15',
+    '-o',
+    'ServerAliveCountMax=3'
   ]
 
   if (route.jumpHost) {
@@ -155,11 +232,11 @@ export function buildSshArgs(route: SshRoute, sshTimeoutSec: number): string[] {
       throw new Error(`Unsafe SSH route rejected: ${route.jumpHost}>${route.target}`)
     }
     return [
-      ...baseOpts,
+      ...localOpts,
       '--',
       route.jumpHost,
       'ssh',
-      ...baseOpts,
+      ...commonOpts,
       '--',
       route.target,
       'python3',
@@ -170,7 +247,7 @@ export function buildSshArgs(route: SshRoute, sshTimeoutSec: number): string[] {
   if (!isValidSshTarget(route.target)) {
     throw new Error(`Unsafe SSH target rejected: ${route.target}`)
   }
-  return [...baseOpts, '--', route.target, 'python3', '-']
+  return [...localOpts, '--', route.target, 'python3', '-']
 }
 
 export function sanitizeErrorText(raw: string): string {
@@ -218,7 +295,7 @@ export function buildRemotePythonProbeScript(requestUrl: string, timeoutSec: num
     '    sys.stdout.flush()',
     '',
     'url = CFG.get("url", "")',
-    'timeout = max(3, min(60, int(CFG.get("timeout", 12))))',
+    'timeout = max(3, min(60, int(CFG.get("timeout", 35))))',
     'if not is_loopback(url):',
     '    emit({"ok": False, "status": 0, "kind": "api_error", "message": "Rejected non-loopback API URL"})',
     '    sys.exit(0)',
@@ -227,7 +304,7 @@ export function buildRemotePythonProbeScript(requestUrl: string, timeoutSec: num
     'req = urllib.request.Request(',
     '    url,',
     '    method="GET",',
-    '    headers={"Accept": "application/json", "User-Agent": "orca-rsi-experiments-board/0.3.0"},',
+    '    headers={"Accept": "application/json", "User-Agent": "orca-rsi-experiments-board/0.3.1"},',
     ')',
     '',
     'try:',
@@ -1219,16 +1296,18 @@ export async function collectRsiSnapshot(
     ownOnly: settings.defaultOwnOnly,
     limit: settings.limit
   })
-  const script = buildRemotePythonProbeScript(requestUrl, settings.sshTimeoutSec)
+  const { httpReadTimeoutSec, sshProcessTimeoutMs } = resolveProbeTimeouts(settings.sshTimeoutSec)
+  const script = buildRemotePythonProbeScript(requestUrl, httpReadTimeoutSec)
   const env = buildExecEnv()
   const sshErrors: string[] = []
 
-  for (const route of routes) {
+  for (let routeIndex = 0; routeIndex < routes.length; routeIndex += 1) {
+    const route = routes[routeIndex]
     let stdout = ''
     try {
-      const args = buildSshArgs(route, settings.sshTimeoutSec)
+      const args = buildSshArgs(route, settings.sshTimeoutSec, { routeIndex })
       const res = await runner('ssh', args, {
-        timeout: (settings.sshTimeoutSec + 6) * 1000,
+        timeout: sshProcessTimeoutMs,
         maxBuffer: DEFAULT_MAX_BUFFER,
         env,
         input: script

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -16,21 +16,32 @@ import {
   collectRsiSnapshot,
   defaultExecRunner,
   enforceSnapshotPayloadBudget,
+  FALLBACK_SSH_CONNECT_TIMEOUT_SEC,
+  getSharedControlMasterDir,
   isValidLoopbackHttpUrl,
   isValidSshTarget,
   MAX_SNAPSHOT_BYTES,
   measureSnapshotBytes,
+  MIN_HTTP_READ_TIMEOUT_SEC,
+  MIN_SSH_PROCESS_TIMEOUT_SEC,
   normalizeRsiPayload,
   parseSshRoutes,
+  PRIMARY_SSH_CONNECT_TIMEOUT_SEC,
+  resolveProbeTimeouts,
+  resolveRouteConnectTimeoutSec,
   sanitizeErrorText,
   sanitizeLoopbackHttpUrl,
   type CommandExecFn
 } from './probe'
 import {
   activateWithDeps,
+  BOOT_DELAY_MS,
+  CACHE_TTL_MS,
   DEFAULT_SETTINGS,
+  loadPersistedSnapshot,
   loadPersistedUiFilters,
   REFRESH_COMMAND_ID,
+  savePersistedSnapshot,
   savePersistedUiFilters
 } from './worker'
 
@@ -47,16 +58,45 @@ describe('SSH safety, loopback SSRF guard, proxy bypass, and payload budget', ()
       ['gpu3_ali', 'gpu3', 'bastion>worker@10.0.0.2']
     )
 
-    const directArgs = buildSshArgs(routes[0], 12)
-    assert.ok(directArgs.includes('BatchMode=yes'))
-    assert.ok(directArgs.includes('ConnectTimeout=12'))
-    assert.equal(directArgs[directArgs.length - 3], 'gpu3_ali')
-    assert.equal(directArgs[directArgs.length - 2], 'python3')
-    assert.equal(directArgs[directArgs.length - 1], '-')
+    const tempCmRoot = mkdtempSync(join(tmpdir(), 'rsi-ssh-cm-test-'))
+    const customCmDir = join(tempCmRoot, 'cm-dir')
+    try {
+      const directArgs = buildSshArgs(routes[0], 12, { routeIndex: 0, controlDir: customCmDir })
+      assert.ok(directArgs.includes('BatchMode=yes'))
+      assert.ok(directArgs.includes(`ConnectTimeout=${PRIMARY_SSH_CONNECT_TIMEOUT_SEC}`))
+      assert.ok(directArgs.includes('ControlMaster=auto'))
+      assert.ok(directArgs.includes(`ControlPath=${customCmDir}/%C`))
+      assert.ok(directArgs.includes('ControlPersist=300'))
+      assert.ok(directArgs.includes('ServerAliveInterval=15'))
+      assert.ok(directArgs.includes('ServerAliveCountMax=3'))
+      assert.equal(directArgs[directArgs.length - 3], 'gpu3_ali')
+      assert.equal(directArgs[directArgs.length - 2], 'python3')
+      assert.equal(directArgs[directArgs.length - 1], '-')
+      assert.equal(existsSync(customCmDir), true)
+      assert.equal(statSync(customCmDir).mode & 0o777, 0o700)
 
-    const jumpArgs = buildSshArgs(routes[2], 12)
-    assert.ok(jumpArgs.includes('bastion'))
-    assert.ok(jumpArgs.includes('worker@10.0.0.2'))
+      const fallbackArgs = buildSshArgs(routes[1], 12, { routeIndex: 1, controlDir: customCmDir })
+      assert.ok(fallbackArgs.includes(`ConnectTimeout=${FALLBACK_SSH_CONNECT_TIMEOUT_SEC}`))
+      assert.ok(fallbackArgs.includes('ControlMaster=auto'))
+      assert.equal(resolveRouteConnectTimeoutSec(12, 0), 6)
+      assert.equal(resolveRouteConnectTimeoutSec(12, 1), 4)
+      assert.equal(resolveRouteConnectTimeoutSec(3, 0), 3)
+      assert.equal(resolveRouteConnectTimeoutSec(3, 1), 3)
+
+      const defaultCmDir = getSharedControlMasterDir()
+      assert.match(defaultCmDir, /^\/tmp\/orca-ssh-cm-/)
+
+      const timeouts = resolveProbeTimeouts(12)
+      assert.equal(timeouts.httpReadTimeoutSec, MIN_HTTP_READ_TIMEOUT_SEC)
+      assert.equal(timeouts.sshProcessTimeoutMs, MIN_SSH_PROCESS_TIMEOUT_SEC * 1000)
+
+      const jumpArgs = buildSshArgs(routes[2], 12, { routeIndex: 2, controlDir: customCmDir })
+      assert.ok(jumpArgs.includes('bastion'))
+      assert.ok(jumpArgs.includes('worker@10.0.0.2'))
+      assert.ok(jumpArgs.includes('ConnectTimeout=4'))
+    } finally {
+      rmSync(tempCmRoot, { recursive: true, force: true })
+    }
   })
 
   test('enforces strict loopback-only HTTP URL guard and builds compact query params cleanly', () => {
@@ -367,6 +407,7 @@ describe('Worker lifecycle, RPC roundtrips, SWR fallback & filter persistence', 
   test('serves rsi.snapshot, rsi.settings, rsi.setFilters, updates status bar, and falls back to lastGoodSnapshot on failure', async () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'rsi-worker-test-'))
     const filterCachePath = join(tempDir, 'ui-filters.json')
+    const snapshotCachePath = join(tempDir, 'snapshot-v1.json')
     let shouldFail = false
     let clock = Date.parse('2026-12-09T12:00:00Z')
 
@@ -405,7 +446,8 @@ describe('Worker lifecycle, RPC roundtrips, SWR fallback & filter persistence', 
               runner: fakeRunner,
               now: () => clock,
               disableBackgroundPolling: true,
-              filterCachePath
+              filterCachePath,
+              snapshotCachePath
             })
           },
           deactivate: () => {
@@ -481,6 +523,351 @@ describe('Worker lifecycle, RPC roundtrips, SWR fallback & filter persistence', 
       assert.equal(reloaded.viewMode, 'timeline')
       await worker.deactivate()
     } finally {
+      cleanupRef.fn?.()
+      rmSync(tempDir, { recursive: true, force: true })
+    }
+  })
+
+  test('passes primary/fallback ConnectTimeout and relaxed background read timeout in collectRsiSnapshot', async () => {
+    const recorded: Array<{ args: string[]; timeout: number; input: string }> = []
+    const runner: CommandExecFn = async (_file, args, options) => {
+      recorded.push({ args, timeout: options.timeout, input: options.input || '' })
+      if (recorded.length === 1) {
+        throw new Error('primary timeout')
+      }
+      return {
+        stdout: JSON.stringify({ ok: true, status: 200, payload: SYNTHETIC_API_PAYLOAD }),
+        stderr: ''
+      }
+    }
+
+    const snap = await collectRsiSnapshot(
+      { ...DEFAULT_SETTINGS, sshHost: 'gpu3_ali,gpu3', sshTimeoutSec: 12 },
+      runner
+    )
+    assert.equal(snap.ok, true)
+    assert.equal(snap.connectedVia, 'gpu3')
+    assert.equal(recorded.length, 2)
+    assert.ok(recorded[0].args.includes('ConnectTimeout=6'))
+    assert.ok(recorded[1].args.includes('ConnectTimeout=4'))
+    assert.ok(recorded[0].args.includes('ControlMaster=auto'))
+    assert.ok(recorded[0].args.includes('ControlPersist=300'))
+    assert.ok(recorded[0].args.includes('ServerAliveInterval=15'))
+    assert.ok(recorded[0].args.includes('ServerAliveCountMax=3'))
+    assert.equal(recorded[0].timeout, 42_000)
+    assert.equal(recorded[1].timeout, 42_000)
+    assert.equal(recorded[0].input.includes('\\"timeout\\":35'), true)
+  })
+
+  test('persists disk snapshot atomically (<200 KiB) and serves L1/L2 SWR in 0ms with async background revalidation', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'rsi-swr-test-'))
+    const filterCachePath = join(tempDir, 'ui-filters.json')
+    const snapshotCachePath = join(tempDir, 'snapshot-v1.json')
+    let clock = Date.parse('2026-12-10T04:00:00Z')
+    let callCount = 0
+    let shouldFail = false
+    const deferred: { resolve: (() => void) | null } = { resolve: null }
+
+    const host = mockHost({
+      settings: {
+        sshHost: 'gpu3_ali,gpu3',
+        apiUrl: 'http://127.0.0.1:8000/api/rsi-experiments',
+        refreshIntervalSec: 90,
+        defaultOwnOnly: true,
+        webUrl: 'https://kaggle.egguo.com/',
+        sshTimeoutSec: 12,
+        limit: 150,
+        statusBarMode: 'summary'
+      },
+      results: {
+        'statusBar.update': { ok: true }
+      }
+    })
+
+    // Seed disk cache first via savePersistedSnapshot
+    const seededSnap = await collectRsiSnapshot(
+      DEFAULT_SETTINGS,
+      async () => ({
+        stdout: JSON.stringify({ ok: true, status: 200, payload: SYNTHETIC_API_PAYLOAD }),
+        stderr: ''
+      }),
+      clock - 120_000
+    )
+    assert.equal(savePersistedSnapshot(seededSnap, snapshotCachePath), true)
+    const loadedDisk = loadPersistedSnapshot(snapshotCachePath)
+    assert.ok(loadedDisk)
+    assert.equal(loadedDisk?.experiments.length, 7)
+    assert.ok(measureSnapshotBytes(loadedDisk!) < 200 * 1024)
+
+    // Non-ok snapshot is ignored by savePersistedSnapshot; corrupt file loads as null
+    assert.equal(savePersistedSnapshot({ ...seededSnap, ok: false }, snapshotCachePath), false)
+    const corruptPath = join(tempDir, 'corrupt.json')
+    writeFileSync(corruptPath, '{not valid json', 'utf8')
+    assert.equal(loadPersistedSnapshot(corruptPath), null)
+
+    const slowRunner: CommandExecFn = async () => {
+      callCount += 1
+      if (shouldFail) {
+        throw new Error('simulated transient ssh error')
+      }
+      await new Promise<void>((resolve) => {
+        deferred.resolve = resolve
+      })
+      return {
+        stdout: JSON.stringify({ ok: true, status: 200, payload: SYNTHETIC_LIVE_API_PAYLOAD }),
+        stderr: ''
+      }
+    }
+
+    const cleanupRef: { fn: (() => void) | null } = { fn: null }
+    try {
+      const worker = await mountWorker(
+        {
+          default: (orca) => {
+            cleanupRef.fn = activateWithDeps(orca, {
+              runner: slowRunner,
+              now: () => clock,
+              disableBackgroundPolling: true,
+              filterCachePath,
+              snapshotCachePath
+            })
+          },
+          deactivate: () => {
+            cleanupRef.fn?.()
+            cleanupRef.fn = null
+          }
+        },
+        { host }
+      )
+
+      // 1. Prewarmed disk cache returns immediately (0ms) while background refresh is still pending
+      const prewarmRes = await worker.request('rsi.snapshot', { force: false })
+      assert.equal(prewarmRes.ok, true)
+      assert.equal(prewarmRes.runningDockerCount, 0)
+      assert.equal(callCount, 1)
+
+      // 2. Concurrent non-forced request while background refresh is in flight also returns immediately without spawning a 2nd probe
+      const secondRes = await worker.request('rsi.snapshot', { force: false })
+      assert.equal(secondRes.runningDockerCount, 0)
+      assert.equal(callCount, 1)
+
+      // 3. Complete background refresh -> pushes rsi.updated and updates disk cache
+      deferred.resolve?.()
+      await new Promise((r) => setTimeout(r, 25))
+      assert.ok(worker.posts.some((p) => p.event === 'rsi.updated'))
+      const latestPost = worker.posts[worker.posts.length - 1]?.payload as { runningDockerCount?: number }
+      assert.equal(latestPost?.runningDockerCount, 2)
+      const persistedAfter = loadPersistedSnapshot(snapshotCachePath)
+      assert.equal(persistedAfter?.runningDockerCount, 2)
+
+      // 4. Within TTL -> returns immediately WITHOUT starting background refresh
+      clock += CACHE_TTL_MS - 1000
+      const withinTtl = await worker.request('rsi.snapshot', { force: false })
+      assert.equal(withinTtl.runningDockerCount, 2)
+      assert.equal(callCount, 1)
+
+      // 5. Past TTL -> returns cached snapshot immediately (0ms) AND triggers background revalidation
+      clock += 2000
+      const expiredRes = await worker.request('rsi.snapshot', { force: false })
+      assert.equal(expiredRes.runningDockerCount, 2)
+      assert.equal(callCount, 2)
+      deferred.resolve?.()
+      await new Promise((r) => setTimeout(r, 25))
+
+      // 6. Degraded lastSnapshot past TTL also returns immediately (0ms) and recovers in background
+      shouldFail = true
+      clock += CACHE_TTL_MS + 1000
+      const degradedSnap = await worker.request('rsi.snapshot', { force: true })
+      assert.equal(degradedSnap.ok, false)
+      assert.equal(degradedSnap.stale, true)
+      shouldFail = false
+      clock += CACHE_TTL_MS + 1000
+      const degradedImmediate = await worker.request('rsi.snapshot', { force: false })
+      assert.equal(degradedImmediate.ok, false)
+      assert.equal(degradedImmediate.stale, true)
+      assert.equal(callCount, 5)
+      deferred.resolve?.()
+      await new Promise((r) => setTimeout(r, 25))
+      const recoveredPost = worker.posts[worker.posts.length - 1]?.payload as { ok?: boolean }
+      assert.equal(recoveredPost?.ok, true)
+
+      await worker.deactivate()
+    } finally {
+      cleanupRef.fn?.()
+      rmSync(tempDir, { recursive: true, force: true })
+    }
+  })
+
+  test('clamps statusBar tooltip to <=256 chars and only advances lastStatusBarSig after update succeeds', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'rsi-sb-test-'))
+    const filterCachePath = join(tempDir, 'ui-filters.json')
+    const snapshotCachePath = join(tempDir, 'snapshot-v1.json')
+    let failFirstStatusBar = true
+    const sbPayloads: Array<Record<string, unknown>> = []
+
+    const host = mockHost({
+      settings: {
+        sshHost: 'gpu3_ali',
+        apiUrl: 'http://127.0.0.1:8000/api/rsi-experiments',
+        refreshIntervalSec: 90,
+        defaultOwnOnly: true,
+        webUrl: 'https://kaggle.egguo.com/',
+        sshTimeoutSec: 12,
+        limit: 150,
+        statusBarMode: 'summary'
+      }
+    })
+
+    const longDockerPayload = {
+      ...SYNTHETIC_LIVE_API_PAYLOAD,
+      live_docker_containers: [
+        {
+          ...SYNTHETIC_LIVE_API_PAYLOAD.live_docker_containers[0],
+          container_name: 'rsi-very-long-container-name-one-0123456789-abcdefghij-001'
+        },
+        {
+          ...SYNTHETIC_LIVE_API_PAYLOAD.live_docker_containers[0],
+          container_name: 'rsi-very-long-container-name-two-0123456789-abcdefghij-002'
+        },
+        {
+          ...SYNTHETIC_LIVE_API_PAYLOAD.live_docker_containers[0],
+          container_name: 'rsi-very-long-container-name-three-0123456789-abcdefghij-003'
+        },
+        {
+          ...SYNTHETIC_LIVE_API_PAYLOAD.live_docker_containers[0],
+          container_name: 'rsi-very-long-container-name-four-0123456789-abcdefghij-004'
+        }
+      ]
+    }
+
+    const fakeRunner: CommandExecFn = async () => ({
+      stdout: JSON.stringify({ ok: true, status: 200, payload: longDockerPayload }),
+      stderr: ''
+    })
+
+    const cleanupRef: { fn: (() => void) | null } = { fn: null }
+    try {
+      const worker = await mountWorker(
+        {
+          default: (orca) => {
+            const wrappedOrca = {
+              ...orca,
+              host: {
+                ...orca.host,
+                call: async (method: string, params?: unknown) => {
+                  if (method === 'statusBar.update') {
+                    sbPayloads.push(params as Record<string, unknown>)
+                    if (failFirstStatusBar) {
+                      failFirstStatusBar = false
+                      throw new Error('simulated statusBar.update rejection')
+                    }
+                    return { ok: true }
+                  }
+                  return (orca.host.call as (m: string, p?: unknown) => Promise<unknown>)(method, params)
+                }
+              }
+            } as Parameters<typeof activateWithDeps>[0]
+
+            cleanupRef.fn = activateWithDeps(wrappedOrca, {
+              runner: fakeRunner,
+              disableBackgroundPolling: true,
+              filterCachePath,
+              snapshotCachePath
+            })
+          },
+          deactivate: () => {
+            cleanupRef.fn?.()
+            cleanupRef.fn = null
+          }
+        },
+        { host }
+      )
+
+      // First update fails -> lastStatusBarSig must NOT be locked
+      await worker.request('rsi.snapshot', { force: true })
+      assert.equal(sbPayloads.length, 1)
+      const firstTooltip = String(sbPayloads[0].tooltip || '')
+      assert.ok(firstTooltip.length <= 256)
+      assert.ok(firstTooltip.endsWith('…'))
+
+      // Second identical snapshot MUST retry statusBar.update because first attempt failed
+      await worker.request('rsi.snapshot', { force: true })
+      assert.equal(sbPayloads.length, 2)
+
+      // Third identical snapshot IS deduplicated because second attempt succeeded
+      await worker.request('rsi.snapshot', { force: true })
+      assert.equal(sbPayloads.length, 2)
+
+      await worker.deactivate()
+    } finally {
+      cleanupRef.fn?.()
+      rmSync(tempDir, { recursive: true, force: true })
+    }
+  })
+
+  test('staggers initial bootTimer to 2200ms by default', async () => {
+    assert.equal(BOOT_DELAY_MS, 2200)
+    const tempDir = mkdtempSync(join(tmpdir(), 'rsi-boot-test-'))
+    const filterCachePath = join(tempDir, 'ui-filters.json')
+    const snapshotCachePath = join(tempDir, 'snapshot-v1.json')
+    const scheduledDelays: number[] = []
+    const origSetTimeout = globalThis.setTimeout
+
+    const host = mockHost({
+      settings: {
+        sshHost: 'gpu3_ali',
+        apiUrl: 'http://127.0.0.1:8000/api/rsi-experiments',
+        refreshIntervalSec: 90,
+        defaultOwnOnly: true,
+        webUrl: 'https://kaggle.egguo.com/',
+        sshTimeoutSec: 12,
+        limit: 150,
+        statusBarMode: 'summary'
+      },
+      results: {
+        'statusBar.update': { ok: true }
+      }
+    })
+
+    const cleanupRef: { fn: (() => void) | null } = { fn: null }
+    try {
+      const worker = await mountWorker(
+        {
+          default: (orca) => {
+            ;(globalThis as unknown as { setTimeout: typeof setTimeout }).setTimeout = ((
+              fn: (...args: unknown[]) => void,
+              delay?: number,
+              ...args: unknown[]
+            ) => {
+              scheduledDelays.push(Number(delay ?? 0))
+              return origSetTimeout(fn, delay, ...args)
+            }) as typeof setTimeout
+            try {
+              cleanupRef.fn = activateWithDeps(orca, {
+                runner: async () => ({
+                  stdout: JSON.stringify({ ok: true, status: 200, payload: SYNTHETIC_API_PAYLOAD }),
+                  stderr: ''
+                }),
+                disableBackgroundPolling: false,
+                filterCachePath,
+                snapshotCachePath
+              })
+            } finally {
+              ;(globalThis as unknown as { setTimeout: typeof setTimeout }).setTimeout = origSetTimeout
+            }
+          },
+          deactivate: () => {
+            cleanupRef.fn?.()
+            cleanupRef.fn = null
+          }
+        },
+        { host }
+      )
+
+      assert.ok(scheduledDelays.includes(2200))
+      await worker.deactivate()
+    } finally {
+      ;(globalThis as unknown as { setTimeout: typeof setTimeout }).setTimeout = origSetTimeout
       cleanupRef.fn?.()
       rmSync(tempDir, { recursive: true, force: true })
     }

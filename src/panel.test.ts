@@ -18,12 +18,20 @@ const require = createRequire(import.meta.url)
 
 const panelApp = require(resolve(ROOT, 'panel/app.js')) as {
   PREFS_STORAGE_KEY: string
+  SNAPSHOT_STORAGE_KEY: string
+  SNAPSHOT_STORAGE_VERSION: number
+  MAX_CACHED_SNAPSHOT_CHARS: number
   PAGE_STEP: number
   COMP_PAGE_STEP: number
   escapeHtml: (v: unknown) => string
   safeHttpUrl: (v: unknown) => string | null
   loadPrefs: (storage?: { getItem: (k: string) => string | null }) => Record<string, unknown>
   savePrefs: (prefs: Record<string, unknown>, storage?: { setItem: (k: string, v: string) => void }) => void
+  loadCachedSnapshot: (storage?: { getItem: (k: string) => string | null }) => RsiBoardSnapshot | null
+  saveCachedSnapshot: (
+    snapshot: RsiBoardSnapshot,
+    storage?: { setItem: (k: string, v: string) => void }
+  ) => boolean
   buildFilterSyncPayload: (uiState: Record<string, unknown>) => Record<string, unknown>
   filterExperiments: typeof filterExperiments
   buildCompetitionGroups: typeof buildCompetitionGroups
@@ -525,5 +533,58 @@ describe('HTML panel CSP compliance, Matte Obsidian tokens, XSS safety, parity, 
     assert.equal(/<svg onload=/i.test(xssZhHtml), false)
     assert.match(xssZhHtml, /&lt;script&gt;alert\(&quot;zh-comp&quot;\)/)
     assert.match(xssZhHtml, /&lt;script&gt;alert\(&quot;zh-exp&quot;\)/)
+  })
+
+  test('supports versioned localStorage snapshot pre-render with capacity guard and parallel Promise.all boot', () => {
+    const js = readFileSync(resolve(ROOT, 'panel/app.js'), 'utf8')
+    assert.match(js, /Promise\.all\(\[hydratePersistedFilters\(\),\s*fetchSnapshot\(false\)\]\)/)
+    assert.equal(panelApp.SNAPSHOT_STORAGE_KEY, 'rsi_board_snapshot_cache_v1')
+    assert.equal(panelApp.SNAPSHOT_STORAGE_VERSION, 1)
+
+    const bag = new Map<string, string>()
+    const fakeStorage = {
+      getItem: (k: string) => bag.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        bag.set(k, v)
+      }
+    }
+
+    assert.equal(panelApp.loadCachedSnapshot(fakeStorage), null)
+    assert.equal(panelApp.saveCachedSnapshot(SYNTHETIC_LIVE_SNAPSHOT, fakeStorage), true)
+    const loaded = panelApp.loadCachedSnapshot(fakeStorage)
+    assert.ok(loaded)
+    assert.equal(loaded?.experiments.length, SYNTHETIC_LIVE_SNAPSHOT.experiments.length)
+
+    // Version mismatch returns null cleanly
+    bag.set(
+      panelApp.SNAPSHOT_STORAGE_KEY,
+      JSON.stringify({ version: 999, snapshot: SYNTHETIC_LIVE_SNAPSHOT })
+    )
+    assert.equal(panelApp.loadCachedSnapshot(fakeStorage), null)
+
+    // Non-ok snapshot is not cached
+    assert.equal(
+      panelApp.saveCachedSnapshot({ ...SYNTHETIC_LIVE_SNAPSHOT, ok: false }, fakeStorage),
+      false
+    )
+
+    // Quota / storage exception is caught safely
+    const throwingStorage = {
+      getItem: () => {
+        throw new Error('SecurityError')
+      },
+      setItem: () => {
+        throw new Error('QuotaExceededError')
+      }
+    }
+    assert.equal(panelApp.saveCachedSnapshot(SYNTHETIC_LIVE_SNAPSHOT, throwingStorage), false)
+    assert.equal(panelApp.loadCachedSnapshot(throwingStorage), null)
+
+    // Oversized payload is rejected by capacity guard
+    const hugeSnap: RsiBoardSnapshot = {
+      ...SYNTHETIC_LIVE_SNAPSHOT,
+      error: 'z'.repeat(panelApp.MAX_CACHED_SNAPSHOT_CHARS + 1024)
+    }
+    assert.equal(panelApp.saveCachedSnapshot(hugeSnap, fakeStorage), false)
   })
 })

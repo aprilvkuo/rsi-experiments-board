@@ -12,9 +12,11 @@ import {
   formatSignedDelta,
   getVerdictMeta,
   isCompetitionExpanded,
+  MAX_STATUS_BAR_TOOLTIP_LENGTH,
   normalizeSotaVerdict,
   normalizeUiFilterState,
-  resolveCompetitionAccountBests
+  resolveCompetitionAccountBests,
+  truncateStatusBarTooltip
 } from './scoring'
 import type { RsiBoardSnapshot } from './types'
 
@@ -356,5 +358,48 @@ describe('RSI scoring, filtering, verdict mapping & status bar summary', () => {
     )
     assert.equal(byCompZh.length, 3)
     assert.ok(byCompZh.every((e) => e.competition === 'demo-tabular-2026'))
+  })
+
+  test('truncates status bar tooltips strictly to <=256 chars with ellipsis across normal and degraded states', () => {
+    assert.equal(MAX_STATUS_BAR_TOOLTIP_LENGTH, 256)
+    const exact256 = 'a'.repeat(256)
+    assert.equal(truncateStatusBarTooltip(exact256), exact256)
+    assert.equal(truncateStatusBarTooltip(exact256).length, 256)
+
+    const over256 = 'x'.repeat(320)
+    const truncated = truncateStatusBarTooltip(over256)
+    assert.equal(truncated.length, 256)
+    assert.ok(truncated.endsWith('…'))
+    assert.equal(truncated.slice(0, 255), 'x'.repeat(255))
+
+    const longContainerSnap: RsiBoardSnapshot = {
+      ...SYNTHETIC_LIVE_SNAPSHOT,
+      stale: true,
+      error: 'SSH 超时详情：' + '远端接口响应缓慢导致连接被中断；'.repeat(25),
+      liveDockerContainers: [
+        ...SYNTHETIC_LIVE_SNAPSHOT.liveDockerContainers,
+        {
+          ...SYNTHETIC_LIVE_SNAPSHOT.liveDockerContainers[0],
+          container_name: 'rsi-extremely-long-container-name-alpha-0123456789-abcdef-001'
+        },
+        {
+          ...SYNTHETIC_LIVE_SNAPSHOT.liveDockerContainers[0],
+          container_name: 'rsi-extremely-long-container-name-beta-0123456789-abcdef-002'
+        }
+      ],
+      health: {
+        state: 'degraded',
+        httpStatus: null,
+        message: '降级原因：' + '连接超时 '.repeat(80)
+      }
+    }
+
+    const summary = buildStatusBarSummary(longContainerSnap, 'summary', DEFAULT_UI_FILTERS)
+    assert.ok(summary.tooltip.length <= 256)
+    assert.ok(summary.tooltip.endsWith('…'))
+
+    const errorsOnly = buildStatusBarSummary(longContainerSnap, 'errors-only', DEFAULT_UI_FILTERS)
+    assert.ok(errorsOnly.tooltip.length <= 256)
+    assert.ok(errorsOnly.tooltip.endsWith('…'))
   })
 })

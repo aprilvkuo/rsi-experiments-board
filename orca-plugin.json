@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "rsi-experiments-board",
   "name": "RSI Experiments Board",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Read-only cross-account RSI experiments sidebar board over SSH loopback API snapshots (<200 KiB), featuring a 2-layer Linear-style collapsible header, 3-cell hairline KPI strip with live Docker drawer, Matte Obsidian dark theme, competition-grouped accordions, plain-Chinese summaries, aligned CV | LB | Δ OS rows, multi-account bests, and status bar summary.",
   "author": {
     "name": "aprilvkuo",

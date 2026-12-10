@@ -711,6 +711,17 @@ function trimFractionalZeros(text: string, minDecimals: number): string {
   return text.slice(0, end)
 }
 
+export const MAX_STATUS_BAR_TOOLTIP_LENGTH = 256
+
+export function truncateStatusBarTooltip(
+  raw: string,
+  maxLen: number = MAX_STATUS_BAR_TOOLTIP_LENGTH
+): string {
+  if (raw.length <= maxLen) return raw
+  if (maxLen <= 1) return raw.slice(0, Math.max(0, maxLen))
+  return `${raw.slice(0, maxLen - 1)}…`
+}
+
 export function buildStatusBarSummary(
   snapshot: RsiBoardSnapshot | null,
   mode: StatusBarMode,
@@ -747,9 +758,10 @@ export function buildStatusBarSummary(
       visible: true,
       text: 'RSI 待上线',
       tone: 'neutral',
-      tooltip:
+      tooltip: truncateStatusBarTooltip(
         snapshot.health.message ||
-        'RSI 实验看板：/api/rsi-experiments 尚未部署或未开放只读接口，点击打开面板查看详情'
+          'RSI 实验看板：/api/rsi-experiments 尚未部署或未开放只读接口，点击打开面板查看详情'
+      )
     }
   }
 
@@ -759,7 +771,9 @@ export function buildStatusBarSummary(
       visible: true,
       text: label,
       tone: 'warning',
-      tooltip: `RSI 实验看板异常：${snapshot.error || snapshot.health.message || '请打开面板重试'}`
+      tooltip: truncateStatusBarTooltip(
+        `RSI 实验看板异常：${snapshot.error || snapshot.health.message || '请打开面板重试'}`
+      )
     }
   }
 
@@ -777,7 +791,9 @@ export function buildStatusBarSummary(
       visible: true,
       text: 'RSI 缓存降级',
       tone: 'warning',
-      tooltip: `RSI 实验看板降级（展示上次成功缓存）：${snapshot.error || snapshot.health.message || '刷新失败'}`
+      tooltip: truncateStatusBarTooltip(
+        `RSI 实验看板降级（展示上次成功缓存）：${snapshot.error || snapshot.health.message || '刷新失败'}`
+      )
     }
   }
 
@@ -836,6 +852,6 @@ export function buildStatusBarSummary(
         : counts.beatsOpensota > 0
           ? 'accent'
           : 'neutral',
-    tooltip: tooltipLines.join('\n')
+    tooltip: truncateStatusBarTooltip(tooltipLines.join('\n'))
   }
 }
