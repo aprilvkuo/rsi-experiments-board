@@ -304,7 +304,7 @@ export function buildRemotePythonProbeScript(requestUrl: string, timeoutSec: num
     'req = urllib.request.Request(',
     '    url,',
     '    method="GET",',
-    '    headers={"Accept": "application/json", "User-Agent": "orca-rsi-experiments-board/0.3.1"},',
+    '    headers={"Accept": "application/json", "User-Agent": "orca-rsi-experiments-board/0.3.2"},',
     ')',
     '',
     'try:',

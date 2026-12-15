@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "rsi-experiments-board",
   "name": "RSI Experiments Board",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Read-only cross-account RSI experiments sidebar board over SSH loopback API snapshots (<200 KiB), featuring a 2-layer Linear-style collapsible header, 3-cell hairline KPI strip with live Docker drawer, Matte Obsidian dark theme, competition-grouped accordions, plain-Chinese summaries, aligned CV | LB | Δ OS rows, multi-account bests, and status bar summary.",
   "author": {
     "name": "aprilvkuo",
@@ -12,7 +12,7 @@
   "homepage": "https://github.com/aprilvkuo/rsi-experiments-board",
   "license": "MIT",
   "engines": {
-    "orca": ">=1.4.248"
+    "orca": ">=1.4.274"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
@@ -27,7 +27,11 @@
       {
         "id": "board",
         "title": "RSI 实验看板",
-        "icon": "activity",
+        "icon": {
+          "path": "M 14 2 V 8 A 2 2 0 0 0 14.245 8.96 L 19.755 19.04 A 2 2 0 0 1 18 22 H 6 A 2 2 0 0 1 4.245 19.04 L 9.755 8.96 A 2 2 0 0 0 10 8 V 2 M 6.45 15 H 17.55 M 8.5 2 H 15.5",
+          "viewBox": "0 0 24 24",
+          "mode": "stroke"
+        },
         "entry": "panel/index.html",
         "ui": "html"
       }
@@ -36,7 +40,7 @@
       {
         "id": "summary",
         "text": "RSI…",
-        "icon": "activity",
+        "icon": "lightbulb",
         "tone": "neutral",
         "tooltip": "RSI 实验看板：点击打开侧边栏",
         "command": "rsi-experiments-board.open"

@@ -1,7 +1,8 @@
-import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { assert, describe, mockHost, mountWorker, test } from 'orca/testing'
 import {
   buildOversizedSyntheticSnapshot,
@@ -42,7 +43,8 @@ import {
   loadPersistedUiFilters,
   REFRESH_COMMAND_ID,
   savePersistedSnapshot,
-  savePersistedUiFilters
+  savePersistedUiFilters,
+  STATUS_BAR_ICON
 } from './worker'
 
 describe('SSH safety, loopback SSRF guard, proxy bypass, and payload budget', () => {
@@ -475,6 +477,7 @@ describe('Worker lifecycle, RPC roundtrips, SWR fallback & filter persistence', 
       const sbCalls1 = host.callsOf('statusBar.update') as Array<Record<string, unknown>>
       assert.ok(sbCalls1.length >= 1)
       assert.equal(sbCalls1[sbCalls1.length - 1].text, 'RSI 7 · 5提 · 2超SOTA · 1计分')
+      assert.equal(sbCalls1[sbCalls1.length - 1].icon, STATUS_BAR_ICON)
 
       // 3. rsi.setFilters RPC persists atomically and updates status bar immediately
       const filterRes = await worker.request('rsi.setFilters', {
@@ -498,6 +501,7 @@ describe('Worker lifecycle, RPC roundtrips, SWR fallback & filter persistence', 
       assert.equal(snap2.experiments.length, 7)
       const sbCalls2 = host.callsOf('statusBar.update') as Array<Record<string, unknown>>
       assert.equal(sbCalls2[sbCalls2.length - 1].tone, 'warning')
+      assert.equal(sbCalls2[sbCalls2.length - 1].icon, 'lightbulb')
 
       // 5. Refresh command returns concise error message when degraded
       const cmdRes = await worker.command(REFRESH_COMMAND_ID)
@@ -871,5 +875,39 @@ describe('Worker lifecycle, RPC roundtrips, SWR fallback & filter persistence', 
       cleanupRef.fn?.()
       rmSync(tempDir, { recursive: true, force: true })
     }
+  })
+
+  test('declares v0.3.2 manifest with custom conical flask SVG panel icon, lightbulb status bar icon, and engines.orca >= 1.4.274', () => {
+    const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+    const manifest = JSON.parse(readFileSync(join(rootDir, 'orca-plugin.json'), 'utf8')) as {
+      manifestVersion: number
+      version: string
+      engines: { orca: string }
+      capabilities: Array<{ kind: string }>
+      contributes: {
+        panels: Array<{ id: string; icon: unknown }>
+        statusBarItems: Array<{ id: string; icon: unknown }>
+      }
+    }
+
+    assert.equal(manifest.manifestVersion, 2)
+    assert.equal(manifest.version, '0.3.2')
+    assert.deepEqual(manifest.capabilities, [{ kind: 'settings:own' }])
+
+    const engineMatch = /^>=(\d+)\.(\d+)\.(\d+)$/.exec(manifest.engines.orca)
+    assert.ok(engineMatch, `Unexpected engines.orca: ${manifest.engines.orca}`)
+    const [major, minor, patch] = engineMatch.slice(1).map(Number)
+    assert.ok(
+      major > 1 || (major === 1 && (minor > 4 || (minor === 4 && patch >= 274))),
+      `Expected engines.orca >= 1.4.274, got ${manifest.engines.orca}`
+    )
+
+    assert.deepEqual(manifest.contributes.panels[0].icon, {
+      path: 'M 14 2 V 8 A 2 2 0 0 0 14.245 8.96 L 19.755 19.04 A 2 2 0 0 1 18 22 H 6 A 2 2 0 0 1 4.245 19.04 L 9.755 8.96 A 2 2 0 0 0 10 8 V 2 M 6.45 15 H 17.55 M 8.5 2 H 15.5',
+      viewBox: '0 0 24 24',
+      mode: 'stroke'
+    })
+    assert.equal(manifest.contributes.statusBarItems[0].icon, 'lightbulb')
+    assert.equal(STATUS_BAR_ICON, 'lightbulb')
   })
 })

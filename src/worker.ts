@@ -31,6 +31,7 @@ import type {
 
 export const PANEL_ID = 'board'
 export const STATUS_BAR_ITEM_ID = 'summary'
+export const STATUS_BAR_ICON = 'lightbulb' as const
 export const OPEN_COMMAND_ID = 'rsi-experiments-board.open'
 export const REFRESH_COMMAND_ID = 'rsi-experiments-board.refresh'
 export const DEFAULT_FILTER_CACHE_PATH = join(
@@ -301,6 +302,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDeps = {}): ()
       if (typeof orca.host?.call === 'function') {
         await orca.host.call('statusBar.update', {
           id: STATUS_BAR_ITEM_ID,
+          icon: STATUS_BAR_ICON,
           text: summary.text,
           tone: summary.tone,
           tooltip: summary.tooltip,
