@@ -688,6 +688,8 @@ describe('HTML panel CSP compliance, Matte Obsidian tokens, XSS safety, parity, 
     // Competition header: shows Priv 0.400 + Pub 0.544, NEVER Public Δ OS (+0.012) next to Priv in comp header
     assert.match(searchClosedHtml, /<span class="rsi-lb-prefix">Priv<\/span>0\.400/)
     assert.match(searchClosedHtml, /rsi-comp-pub-sub[^>]*>Pub 0\.544</)
+    assert.match(searchClosedHtml, /全队最优 Priv 0\.415 \(bob-test #35\)/)
+    assert.match(searchClosedHtml, /全队 Priv 0\.415 \(bob-test #35\)/)
     assert.equal(searchClosedHtml.includes('rsi-comp-delta'), false)
 
     // Experiment table column header switches to CV | Pub/Priv | Δ Pub

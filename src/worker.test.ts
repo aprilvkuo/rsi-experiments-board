@@ -880,7 +880,7 @@ describe('Worker lifecycle, RPC roundtrips, SWR fallback & filter persistence', 
     }
   })
 
-  test('declares v0.3.2 manifest with custom conical flask SVG panel icon, lightbulb status bar icon, and engines.orca >= 1.4.274', () => {
+  test('declares v0.4.0 manifest with custom conical flask SVG panel icon, lightbulb status bar icon, and engines.orca >= 1.4.274', () => {
     const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '..')
     const manifest = JSON.parse(readFileSync(join(rootDir, 'orca-plugin.json'), 'utf8')) as {
       manifestVersion: number
@@ -894,7 +894,7 @@ describe('Worker lifecycle, RPC roundtrips, SWR fallback & filter persistence', 
     }
 
     assert.equal(manifest.manifestVersion, 2)
-    assert.equal(manifest.version, '0.3.2')
+    assert.equal(manifest.version, '0.4.0')
     assert.deepEqual(manifest.capabilities, [{ kind: 'settings:own' }])
 
     const engineMatch = /^>=(\d+)\.(\d+)\.(\d+)$/.exec(manifest.engines.orca)

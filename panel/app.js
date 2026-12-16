@@ -1674,14 +1674,40 @@
           ? ` (#${group.bestOwnPrivateRank}${comp.team_count ? `/${comp.team_count}` : ''})`
           : ''
       const tipParts = [`最终 Priv ${privText}${privRankStr}`]
+      const hasTeamPrivDiff =
+        typeof comp.all_own_best_private_score === 'number' &&
+        Number.isFinite(comp.all_own_best_private_score) &&
+        (Math.abs(comp.all_own_best_private_score - group.bestOwnPrivateScore) > 1e-9 ||
+          (typeof comp.all_own_best_private_rank === 'number' &&
+            Number.isFinite(comp.all_own_best_private_rank) &&
+            comp.all_own_best_private_rank !== group.bestOwnPrivateRank))
+      if (hasTeamPrivDiff) {
+        const teamPrivText = formatCompactScore(comp.all_own_best_private_score)
+        const teamAcct = comp.all_own_best_private_account || ''
+        const teamRank =
+          typeof comp.all_own_best_private_rank === 'number' && Number.isFinite(comp.all_own_best_private_rank)
+            ? `#${comp.all_own_best_private_rank}`
+            : ''
+        const teamSuffix = [teamAcct, teamRank].filter(Boolean).join(' ')
+        tipParts.push(`全队最优 Priv ${teamPrivText}${teamSuffix ? ` (${teamSuffix})` : ''}`)
+      }
       let pubSubHtml = ''
       if (hasOwnBest) {
         const pubText = formatCompactScore(group.bestOwnScore)
+        const mainPubMatches =
+          typeof comp.main_best_score !== 'number' ||
+          !Number.isFinite(comp.main_best_score) ||
+          Math.abs(comp.main_best_score - group.bestOwnScore) <= 1e-9
         const pubRankStr =
           group.bestOwnPublicRank !== null && group.bestOwnPublicRank !== undefined
             ? ` (#${group.bestOwnPublicRank})`
             : ''
-        tipParts.push(`Pub ${pubText}${pubRankStr}`)
+        if (mainPubMatches) {
+          tipParts.push(`Pub ${pubText}${pubRankStr}`)
+        } else {
+          tipParts.push(`全队 Pub ${pubText}`)
+          tipParts.push(`主号 Pub ${formatCompactScore(comp.main_best_score)}${pubRankStr}`)
+        }
         pubSubHtml = `<span class="rsi-comp-pub-sub mono" title="${escapeHtml(tipParts.join(' · '))}">Pub ${escapeHtml(pubText)}</span>`
       }
       if (hasOpenSota) {
@@ -1741,6 +1767,27 @@
       if (comp.metric) metaParts.push(`${comp.metric} (${dirArrow})`)
       if (group.hasPrivateLb && group.bestOwnPrivateRank !== null && group.bestOwnPrivateRank !== undefined) {
         metaParts.push(`Priv #${group.bestOwnPrivateRank}${comp.team_count ? `/${comp.team_count}` : ''}`)
+      }
+      if (
+        group.hasPrivateLb &&
+        typeof comp.all_own_best_private_score === 'number' &&
+        Number.isFinite(comp.all_own_best_private_score) &&
+        (group.bestOwnPrivateScore === null ||
+          group.bestOwnPrivateScore === undefined ||
+          Math.abs(comp.all_own_best_private_score - group.bestOwnPrivateScore) > 1e-9 ||
+          (typeof comp.all_own_best_private_rank === 'number' &&
+            Number.isFinite(comp.all_own_best_private_rank) &&
+            comp.all_own_best_private_rank !== group.bestOwnPrivateRank))
+      ) {
+        const teamAcct = comp.all_own_best_private_account || ''
+        const teamRank =
+          typeof comp.all_own_best_private_rank === 'number' && Number.isFinite(comp.all_own_best_private_rank)
+            ? `#${comp.all_own_best_private_rank}`
+            : ''
+        const teamSuffix = [teamAcct, teamRank].filter(Boolean).join(' ')
+        metaParts.push(
+          `全队 Priv ${formatCompactScore(comp.all_own_best_private_score)}${teamSuffix ? ` (${teamSuffix})` : ''}`
+        )
       }
       if (group.bestOwnPublicRank !== null && group.bestOwnPublicRank !== undefined) {
         metaParts.push(`Pub #${group.bestOwnPublicRank}`)
