@@ -2,7 +2,10 @@ import type {
   BoardViewMode,
   CompetitionAccountBest,
   CompetitionGroup,
+  CompetitionGroupPartition,
+  CompetitionLifecycleFilter,
   CompetitionZhSummary,
+  ExperimentSourceFilter,
   ExperimentStatusFilter,
   KpiCounts,
   LiveDockerContainer,
@@ -23,6 +26,8 @@ export const DEFAULT_UI_FILTERS: UiFilterState = {
   competition: 'all',
   account: 'all',
   status: 'all',
+  source: 'all',
+  lifecycle: 'all',
   search: '',
   viewMode: 'grouped'
 }
@@ -32,9 +37,17 @@ const VALID_STATUS_FILTERS = new Set<ExperimentStatusFilter>([
   'running',
   'submitted',
   'pending',
-  'beat',
-  'pure_rsi'
+  'beat_sota'
 ])
+
+const VALID_SOURCE_FILTERS = new Set<ExperimentSourceFilter>([
+  'all',
+  'pure_rsi_container',
+  'manifest_submission',
+  'local_experiment'
+])
+
+const VALID_LIFECYCLE_FILTERS = new Set<CompetitionLifecycleFilter>(['all', 'active', 'expired'])
 
 const VALID_VERDICTS = new Set<SotaVerdict>([
   'beat',
@@ -124,15 +137,40 @@ export function normalizeUiFilterState(raw: unknown): UiFilterState {
     typeof obj.account === 'string' && obj.account.trim()
       ? obj.account.trim().slice(0, 128)
       : 'all'
+
   const statusRaw = typeof obj.status === 'string' ? obj.status.trim() : 'all'
-  const status: ExperimentStatusFilter = VALID_STATUS_FILTERS.has(
-    statusRaw as ExperimentStatusFilter
+  const sourceRaw = typeof obj.source === 'string' ? obj.source.trim() : 'all'
+  const lifecycleRaw = typeof obj.lifecycle === 'string' ? obj.lifecycle.trim() : 'all'
+
+  let source: ExperimentSourceFilter = VALID_SOURCE_FILTERS.has(
+    sourceRaw as ExperimentSourceFilter
   )
-    ? (statusRaw as ExperimentStatusFilter)
+    ? (sourceRaw as ExperimentSourceFilter)
     : 'all'
+
+  let status: ExperimentStatusFilter = 'all'
+  if (statusRaw === 'pure_rsi') {
+    // Lossless migration from legacy v0.3.x ui-filters.json: status='pure_rsi' -> status='all', source='pure_rsi_container'
+    status = 'all'
+    if (source === 'all') {
+      source = 'pure_rsi_container'
+    }
+  } else if (statusRaw === 'beat') {
+    // Lossless migration from legacy v0.3.x status='beat' -> 'beat_sota'
+    status = 'beat_sota'
+  } else if (VALID_STATUS_FILTERS.has(statusRaw as ExperimentStatusFilter)) {
+    status = statusRaw as ExperimentStatusFilter
+  }
+
+  const lifecycle: CompetitionLifecycleFilter = VALID_LIFECYCLE_FILTERS.has(
+    lifecycleRaw as CompetitionLifecycleFilter
+  )
+    ? (lifecycleRaw as CompetitionLifecycleFilter)
+    : 'all'
+
   const search = typeof obj.search === 'string' ? obj.search.trim().slice(0, 128) : ''
   const viewMode: BoardViewMode = obj.viewMode === 'timeline' ? 'timeline' : 'grouped'
-  return { competition, account, status, search, viewMode }
+  return { competition, account, status, source, lifecycle, search, viewMode }
 }
 
 export function hasActiveFilters(filters: UiFilterState): boolean {
@@ -140,8 +178,98 @@ export function hasActiveFilters(filters: UiFilterState): boolean {
     filters.competition !== 'all' ||
     filters.account !== 'all' ||
     filters.status !== 'all' ||
+    filters.source !== 'all' ||
+    filters.lifecycle !== 'all' ||
     filters.search.trim().length > 0
   )
+}
+
+export function countActiveFilterDimensions(filters: UiFilterState): number {
+  let count = 0
+  if (filters.competition !== 'all') count += 1
+  if (filters.account !== 'all') count += 1
+  if (filters.status !== 'all') count += 1
+  if (filters.source !== 'all') count += 1
+  if (filters.lifecycle !== 'all') count += 1
+  if (filters.search.trim().length > 0) count += 1
+  return count
+}
+
+export function isCompetitionExpired(
+  comp: Pick<RsiCompetition, 'is_expired' | 'competition_status' | 'deadline'> | null | undefined,
+  nowMs: number = Date.now()
+): boolean {
+  if (!comp) return false
+  if (typeof comp.is_expired === 'boolean') return comp.is_expired
+  if (typeof comp.competition_status === 'string') {
+    const st = comp.competition_status.trim().toLowerCase()
+    if (st === 'closed' || st === 'expired' || st === 'ended') return true
+  }
+  if (typeof comp.deadline === 'string' && comp.deadline.trim()) {
+    const dl = Date.parse(comp.deadline)
+    if (Number.isFinite(dl) && dl < nowMs) return true
+  }
+  return false
+}
+
+export function formatDeadlineRemaining(
+  comp: Pick<RsiCompetition, 'is_expired' | 'competition_status' | 'deadline'> | null | undefined,
+  nowMs: number = Date.now()
+): string | null {
+  if (!comp || isCompetitionExpired(comp, nowMs)) return null
+  if (typeof comp.deadline !== 'string' || !comp.deadline.trim()) return null
+  const dl = Date.parse(comp.deadline)
+  if (!Number.isFinite(dl)) return null
+  const diffMs = dl - nowMs
+  if (diffMs <= 0) return null
+  const dayMs = 86_400_000
+  if (diffMs < dayMs) return '<1d'
+  const days = Math.floor(diffMs / dayMs)
+  return `${days}d`
+}
+
+export function hasCompetitionPrivateLb(
+  comp: RsiCompetition | null | undefined,
+  compExperiments: RsiExperiment[] = []
+): boolean {
+  if (comp?.has_private_lb === true) return true
+  if (
+    comp &&
+    ((typeof comp.main_best_private_score === 'number' && Number.isFinite(comp.main_best_private_score)) ||
+      (typeof comp.all_own_best_private_score === 'number' && Number.isFinite(comp.all_own_best_private_score)))
+  ) {
+    return true
+  }
+  if (comp && Array.isArray(comp.account_bests)) {
+    for (const ab of comp.account_bests) {
+      if (typeof ab.best_private_score === 'number' && Number.isFinite(ab.best_private_score)) {
+        return true
+      }
+    }
+  }
+  for (const exp of compExperiments) {
+    if (typeof exp.private_score === 'number' && Number.isFinite(exp.private_score)) {
+      return true
+    }
+  }
+  return false
+}
+
+export function getExperimentPublicRank(exp: Pick<RsiExperiment, 'public_rank' | 'rank'>): number | null {
+  if (typeof exp.public_rank === 'number' && Number.isFinite(exp.public_rank)) {
+    return exp.public_rank
+  }
+  if (typeof exp.rank === 'number' && Number.isFinite(exp.rank)) {
+    return exp.rank
+  }
+  return null
+}
+
+export function getExperimentPrivateRank(exp: Pick<RsiExperiment, 'private_rank'>): number | null {
+  if (typeof exp.private_rank === 'number' && Number.isFinite(exp.private_rank)) {
+    return exp.private_rank
+  }
+  return null
 }
 
 export function isPendingExperiment(exp: RsiExperiment): boolean {
@@ -154,6 +282,14 @@ export function isPureRsiExperiment(exp: RsiExperiment): boolean {
     Boolean(exp.harness_id) ||
     Boolean(exp.brain_model)
   )
+}
+
+export function matchesSourceFilter(exp: RsiExperiment, source: ExperimentSourceFilter): boolean {
+  if (source === 'all') return true
+  if (source === 'pure_rsi_container') return isPureRsiExperiment(exp)
+  if (source === 'manifest_submission') return exp.source_type === 'manifest_submission'
+  if (source === 'local_experiment') return exp.source_type === 'local_experiment'
+  return true
 }
 
 export function isSubmittedExperiment(exp: RsiExperiment): boolean {
@@ -221,11 +357,17 @@ export function matchesDockerContainerSearch(
 
 export function countActiveRunningDocker(
   snapshot: RsiBoardSnapshot | null,
-  filters: UiFilterState = DEFAULT_UI_FILTERS
+  filters: UiFilterState = DEFAULT_UI_FILTERS,
+  nowMs: number = Date.now()
 ): number {
   if (!snapshot || !snapshot.liveDockerAvailable) return 0
   if (!hasActiveFilters(filters)) {
     return snapshot.runningDockerCount
+  }
+
+  const compMap = new Map<string, RsiCompetition>()
+  for (const c of snapshot.competitions) {
+    if (c && c.slug) compMap.set(c.slug, c)
   }
 
   const containers = Array.isArray(snapshot.liveDockerContainers)
@@ -236,6 +378,12 @@ export function countActiveRunningDocker(
       if (filters.competition !== 'all' && container.competition !== filters.competition) {
         return false
       }
+      if (filters.lifecycle !== 'all') {
+        const comp = container.competition ? compMap.get(container.competition) : undefined
+        const expired = isCompetitionExpired(comp, nowMs)
+        if (filters.lifecycle === 'active' && expired) return false
+        if (filters.lifecycle === 'expired' && !expired) return false
+      }
       if (filters.search && !matchesDockerContainerSearch(container, filters.search)) {
         return false
       }
@@ -244,7 +392,12 @@ export function countActiveRunningDocker(
   }
 
   if (filters.competition !== 'all') {
-    const comp = snapshot.competitions.find((c) => c.slug === filters.competition)
+    const comp = compMap.get(filters.competition)
+    if (filters.lifecycle !== 'all') {
+      const expired = isCompetitionExpired(comp, nowMs)
+      if (filters.lifecycle === 'active' && expired) return 0
+      if (filters.lifecycle === 'expired' && !expired) return 0
+    }
     return typeof comp?.running_docker_count === 'number' ? comp.running_docker_count : 0
   }
   return snapshot.runningDockerCount
@@ -295,15 +448,16 @@ export function filterExperiments(
   experiments: RsiExperiment[],
   filters: UiFilterState,
   dockerCtx?: LiveDockerFilterContext,
-  competitions?: RsiCompetition[]
+  competitions?: RsiCompetition[],
+  nowMs: number = Date.now()
 ): RsiExperiment[] {
   const liveAvailable = Boolean(dockerCtx?.liveDockerAvailable)
   const liveContainers = dockerCtx?.liveDockerContainers
-  const compZhMap = new Map<string, CompetitionZhSummary | null>()
+  const compMap = new Map<string, RsiCompetition>()
   if (Array.isArray(competitions)) {
     for (const comp of competitions) {
-      if (comp && comp.slug && comp.zh_summary) {
-        compZhMap.set(comp.slug, comp.zh_summary)
+      if (comp && comp.slug) {
+        compMap.set(comp.slug, comp)
       }
     }
   }
@@ -311,6 +465,12 @@ export function filterExperiments(
   return experiments.filter((exp) => {
     if (filters.competition !== 'all' && exp.competition !== filters.competition) {
       return false
+    }
+    if (filters.lifecycle !== 'all') {
+      const comp = compMap.get(exp.competition)
+      const expired = isCompetitionExpired(comp, nowMs)
+      if (filters.lifecycle === 'active' && expired) return false
+      if (filters.lifecycle === 'expired' && !expired) return false
     }
     if (filters.account !== 'all' && (exp.account || '') !== filters.account) {
       return false
@@ -327,13 +487,14 @@ export function filterExperiments(
     if (filters.status === 'pending' && !isPendingExperiment(exp)) {
       return false
     }
-    if (filters.status === 'beat' && exp.sota_verdict !== 'beat') {
+    if (filters.status === 'beat_sota' && exp.sota_verdict !== 'beat') {
       return false
     }
-    if (filters.status === 'pure_rsi' && !isPureRsiExperiment(exp)) {
+    if (filters.source !== 'all' && !matchesSourceFilter(exp, filters.source)) {
       return false
     }
-    if (filters.search && !matchesExperimentSearch(exp, filters.search, compZhMap.get(exp.competition))) {
+    const compZh = compMap.get(exp.competition)?.zh_summary ?? null
+    if (filters.search && !matchesExperimentSearch(exp, filters.search, compZh)) {
       return false
     }
     return true
@@ -366,15 +527,26 @@ export function compareScoreBetter(
 
 export function sortAccountBests(
   items: CompetitionAccountBest[],
-  direction: MetricDirection
+  direction: MetricDirection,
+  preferPrivate = false
 ): CompetitionAccountBest[] {
   return [...items].sort((a, b) => {
     const aMain = a.account_role === 'main' ? 1 : 0
     const bMain = b.account_role === 'main' ? 1 : 0
     if (aMain !== bMain) return bMain - aMain
 
+    if (preferPrivate) {
+      const privCmp = compareScoreBetter(a.best_private_score, b.best_private_score, direction)
+      if (privCmp !== 0) return privCmp
+    }
+
     const pubCmp = compareScoreBetter(a.best_public_score, b.best_public_score, direction)
     if (pubCmp !== 0) return pubCmp
+
+    if (!preferPrivate) {
+      const privCmp = compareScoreBetter(a.best_private_score, b.best_private_score, direction)
+      if (privCmp !== 0) return privCmp
+    }
 
     const cvCmp = compareScoreBetter(a.best_cv_score, b.best_cv_score, direction)
     if (cvCmp !== 0) return cvCmp
@@ -391,7 +563,8 @@ export function sortAccountBests(
 
 export function computeCompetitionAccountBests(
   competition: Pick<RsiCompetition, 'slug' | 'direction'>,
-  experiments: RsiExperiment[]
+  experiments: RsiExperiment[],
+  preferPrivate = false
 ): CompetitionAccountBest[] {
   const byAccount = new Map<string, CompetitionAccountBest>()
   for (const exp of experiments) {
@@ -406,7 +579,10 @@ export function computeCompetitionAccountBests(
         account_role: exp.account_role || 'test',
         account_label: exp.account_label || (exp.account_role === 'main' ? '主号' : '测试号'),
         best_public_score: null,
+        best_private_score: null,
         best_cv_score: null,
+        public_rank: null,
+        private_rank: null,
         submitted_count: 0,
         total_count: 0
       }
@@ -426,6 +602,20 @@ export function computeCompetitionAccountBests(
       isBetterScore(exp.public_score, entry.best_public_score, competition.direction)
     ) {
       entry.best_public_score = exp.public_score
+      const pubRank = getExperimentPublicRank(exp)
+      if (pubRank !== null) {
+        entry.public_rank = pubRank
+      }
+    }
+    if (
+      typeof exp.private_score === 'number' &&
+      isBetterScore(exp.private_score, entry.best_private_score, competition.direction)
+    ) {
+      entry.best_private_score = exp.private_score
+      const privRank = getExperimentPrivateRank(exp)
+      if (privRank !== null) {
+        entry.private_rank = privRank
+      }
     }
     if (
       typeof exp.cv_score === 'number' &&
@@ -435,17 +625,18 @@ export function computeCompetitionAccountBests(
     }
   }
 
-  return sortAccountBests(Array.from(byAccount.values()), competition.direction)
+  return sortAccountBests(Array.from(byAccount.values()), competition.direction, preferPrivate)
 }
 
 export function resolveCompetitionAccountBests(
   competition: RsiCompetition,
-  allExperiments: RsiExperiment[]
+  allExperiments: RsiExperiment[],
+  preferPrivate = false
 ): CompetitionAccountBest[] {
   if (Array.isArray(competition.account_bests) && competition.account_bests.length > 0) {
-    return sortAccountBests(competition.account_bests, competition.direction)
+    return sortAccountBests(competition.account_bests, competition.direction, preferPrivate)
   }
-  return computeCompetitionAccountBests(competition, allExperiments)
+  return computeCompetitionAccountBests(competition, allExperiments, preferPrivate)
 }
 
 export function computeCompetitionVerdict(
@@ -476,7 +667,8 @@ export function computeCompetitionVerdict(
 export function buildCompetitionGroups(
   snapshot: RsiBoardSnapshot,
   filteredExperiments: RsiExperiment[],
-  filters: UiFilterState = DEFAULT_UI_FILTERS
+  filters: UiFilterState = DEFAULT_UI_FILTERS,
+  nowMs: number = Date.now()
 ): CompetitionGroup[] {
   const allExpsByComp = new Map<string, RsiExperiment[]>()
   for (const exp of snapshot.experiments) {
@@ -540,6 +732,10 @@ export function buildCompetitionGroups(
       ? Math.max(comp.running_docker_count ?? 0, dockers.length)
       : 0
 
+    const expired = isCompetitionExpired(comp, nowMs)
+    if (filters.lifecycle === 'active' && expired) continue
+    if (filters.lifecycle === 'expired' && !expired) continue
+
     if (activeFilters) {
       if (matched.length === 0) continue
     } else if (allForComp.length === 0 && runningDockerCount === 0 && comp.count === 0) {
@@ -563,6 +759,11 @@ export function buildCompetitionGroups(
           ? comp.main_best_score
           : null
 
+    let bestOwnPublicRank: number | null =
+      typeof comp.main_best_public_rank === 'number' && Number.isFinite(comp.main_best_public_rank)
+        ? comp.main_best_public_rank
+        : null
+
     if (bestOwnScore === null) {
       for (const exp of allForComp) {
         if (
@@ -570,6 +771,64 @@ export function buildCompetitionGroups(
           isBetterScore(exp.public_score, bestOwnScore, comp.direction)
         ) {
           bestOwnScore = exp.public_score
+          const pubRank = getExperimentPublicRank(exp)
+          if (pubRank !== null) bestOwnPublicRank = pubRank
+        }
+      }
+    }
+
+    const hasPrivateLb = hasCompetitionPrivateLb(comp, allForComp)
+    const accountBests = resolveCompetitionAccountBests(comp, allForComp, hasPrivateLb)
+
+    let bestOwnPrivateScore: number | null = null
+    let bestOwnPrivateRank: number | null = null
+    let bestOwnPrivateAccount: string | null = null
+
+    if (
+      typeof comp.main_best_private_score === 'number' &&
+      Number.isFinite(comp.main_best_private_score)
+    ) {
+      bestOwnPrivateScore = comp.main_best_private_score
+      bestOwnPrivateRank =
+        typeof comp.main_best_private_rank === 'number' && Number.isFinite(comp.main_best_private_rank)
+          ? comp.main_best_private_rank
+          : null
+      const mainAcct = accountBests.find((ab) => ab.account_role === 'main')
+      bestOwnPrivateAccount = mainAcct?.account ?? null
+    } else if (
+      typeof comp.all_own_best_private_score === 'number' &&
+      Number.isFinite(comp.all_own_best_private_score)
+    ) {
+      bestOwnPrivateScore = comp.all_own_best_private_score
+      bestOwnPrivateRank =
+        typeof comp.all_own_best_private_rank === 'number' &&
+        Number.isFinite(comp.all_own_best_private_rank)
+          ? comp.all_own_best_private_rank
+          : null
+      bestOwnPrivateAccount = comp.all_own_best_private_account ?? null
+    } else if (hasPrivateLb) {
+      // Fallback: prefer main account's best private_score, then all own experiments
+      for (const exp of allForComp) {
+        if (exp.account_role !== 'main') continue
+        if (
+          typeof exp.private_score === 'number' &&
+          isBetterScore(exp.private_score, bestOwnPrivateScore, comp.direction)
+        ) {
+          bestOwnPrivateScore = exp.private_score
+          bestOwnPrivateRank = getExperimentPrivateRank(exp)
+          bestOwnPrivateAccount = exp.account
+        }
+      }
+      if (bestOwnPrivateScore === null) {
+        for (const exp of allForComp) {
+          if (
+            typeof exp.private_score === 'number' &&
+            isBetterScore(exp.private_score, bestOwnPrivateScore, comp.direction)
+          ) {
+            bestOwnPrivateScore = exp.private_score
+            bestOwnPrivateRank = getExperimentPrivateRank(exp)
+            bestOwnPrivateAccount = exp.account
+          }
         }
       }
     }
@@ -588,15 +847,25 @@ export function buildCompetitionGroups(
       allExperimentsCount: Math.max(comp.count, allForComp.length),
       runningDockerCount,
       dockerContainers: dockers,
-      accountBests: resolveCompetitionAccountBests(comp, allForComp),
+      accountBests,
       latestTimestampMs: latestTs,
       bestOwnScore,
+      bestOwnPrivateScore,
+      bestOwnPrivateAccount,
+      bestOwnPrivateRank,
+      bestOwnPublicRank,
+      hasPrivateLb,
+      isExpired: expired,
       deltaOpenSota,
       verdict
     })
   }
 
   groups.sort((a, b) => {
+    // 0. Active competitions before expired competitions
+    if (a.isExpired !== b.isExpired) {
+      return a.isExpired ? 1 : -1
+    }
     // 1. running_docker_count descending (active dockers first)
     if (a.runningDockerCount !== b.runningDockerCount) {
       return b.runningDockerCount - a.runningDockerCount
@@ -615,6 +884,33 @@ export function buildCompetitionGroups(
   return groups
 }
 
+export function partitionCompetitionGroups(groups: CompetitionGroup[]): CompetitionGroupPartition {
+  const active: CompetitionGroup[] = []
+  const expired: CompetitionGroup[] = []
+  for (const g of groups) {
+    if (g.isExpired) expired.push(g)
+    else active.push(g)
+  }
+  return { active, expired }
+}
+
+export function shouldExpandExpiredSection(
+  expiredGroups: CompetitionGroup[],
+  filters: UiFilterState = DEFAULT_UI_FILTERS,
+  manualOpen = false
+): boolean {
+  if (expiredGroups.length === 0) return false
+  if (filters.lifecycle === 'expired') return true
+  if (
+    filters.competition !== 'all' &&
+    expiredGroups.some((g) => g.slug === filters.competition)
+  ) {
+    return true
+  }
+  if (filters.search.trim().length > 0) return true
+  return Boolean(manualOpen)
+}
+
 export function isCompetitionExpanded(
   slug: string,
   index: number,
@@ -629,6 +925,45 @@ export function isCompetitionExpanded(
     return true
   }
   return index === 0
+}
+
+export function getEmptyWindowHint(
+  snapshot: RsiBoardSnapshot,
+  filters: UiFilterState
+): string {
+  const returned = snapshot.experiments.length
+  const total = Math.max(returned, snapshot.summary?.total ?? returned)
+  if (total <= returned) {
+    return '当前筛选条件下暂无匹配实验'
+  }
+
+  let globalMatchCount = 0
+  if (!filters.search.trim()) {
+    if (filters.status === 'pending' && (snapshot.summary?.pending ?? 0) > 0) {
+      globalMatchCount = snapshot.summary.pending
+    } else if (filters.status === 'beat_sota' && (snapshot.summary?.beats_opensota ?? 0) > 0) {
+      globalMatchCount = snapshot.summary.beats_opensota
+    } else if (filters.status === 'submitted' && (snapshot.summary?.submitted ?? 0) > 0) {
+      globalMatchCount = snapshot.summary.submitted
+    } else if (filters.source !== 'all') {
+      const bySrc = Number(snapshot.summary?.by_source?.[filters.source] ?? 0)
+      if (filters.source === 'pure_rsi_container') {
+        globalMatchCount = Math.max(bySrc, snapshot.summary?.pure_rsi_runs ?? 0)
+      } else {
+        globalMatchCount = bySrc
+      }
+    } else if (filters.account !== 'all') {
+      globalMatchCount = Number(snapshot.summary?.by_account?.[filters.account] ?? 0)
+    } else if (filters.competition !== 'all') {
+      const comp = snapshot.competitions.find((c) => c.slug === filters.competition)
+      globalMatchCount = Number(comp?.count ?? 0)
+    }
+  }
+
+  if (globalMatchCount > 0) {
+    return `当前近 ${returned} 条窗口内无命中（全量共 ${globalMatchCount} 条）`
+  }
+  return `当前近 ${returned} 条窗口内无命中（全量共 ${total} 条）`
 }
 
 export function computeKpiCounts(
@@ -725,7 +1060,8 @@ export function truncateStatusBarTooltip(
 export function buildStatusBarSummary(
   snapshot: RsiBoardSnapshot | null,
   mode: StatusBarMode,
-  filters: UiFilterState = DEFAULT_UI_FILTERS
+  filters: UiFilterState = DEFAULT_UI_FILTERS,
+  nowMs: number = Date.now()
 ): StatusBarSummary {
   if (mode === 'off') {
     return {
@@ -803,9 +1139,9 @@ export function buildStatusBarSummary(
     liveDockerContainers: snapshot.liveDockerContainers
   }
   const filteredRows = filteredActive
-    ? filterExperiments(snapshot.experiments, filters, dockerCtx, snapshot.competitions)
+    ? filterExperiments(snapshot.experiments, filters, dockerCtx, snapshot.competitions, nowMs)
     : snapshot.experiments
-  const activeRunningDocker = countActiveRunningDocker(snapshot, filters)
+  const activeRunningDocker = countActiveRunningDocker(snapshot, filters, nowMs)
   const counts = computeKpiCounts(filteredRows, snapshot.summary, filters, activeRunningDocker)
 
   const parts =

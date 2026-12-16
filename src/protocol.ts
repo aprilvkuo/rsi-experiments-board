@@ -18,7 +18,7 @@ declare module 'orca' {
     'rsi.settings': {
       output: PluginSettings
     }
-    /** Read persisted UI filters & viewMode from worker cache. */
+    /** Read persisted UI filters (status/source/lifecycle/viewMode) from worker cache. */
     'rsi.filters': {
       output: UiFilterState
     }

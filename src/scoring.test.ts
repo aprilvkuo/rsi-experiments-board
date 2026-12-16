@@ -1,5 +1,5 @@
 import { assert, describe, test } from 'orca/testing'
-import { SYNTHETIC_LIVE_SNAPSHOT, SYNTHETIC_SNAPSHOT, SYNTHETIC_ZH_SNAPSHOT } from './fixtures'
+import { SYNTHETIC_LIVE_SNAPSHOT, SYNTHETIC_SNAPSHOT, SYNTHETIC_V040_SNAPSHOT, SYNTHETIC_ZH_SNAPSHOT } from './fixtures'
 import {
   buildCompetitionGroups,
   buildStatusBarSummary,
@@ -16,6 +16,14 @@ import {
   normalizeSotaVerdict,
   normalizeUiFilterState,
   resolveCompetitionAccountBests,
+  formatDeadlineRemaining,
+  getEmptyWindowHint,
+  getExperimentPrivateRank,
+  getExperimentPublicRank,
+  hasCompetitionPrivateLb,
+  isCompetitionExpired,
+  partitionCompetitionGroups,
+  shouldExpandExpiredSection,
   truncateStatusBarTooltip
 } from './scoring'
 import type { RsiBoardSnapshot } from './types'
@@ -57,8 +65,8 @@ describe('RSI scoring, filtering, verdict mapping & status bar summary', () => {
     const aliceOnly = filterExperiments(all, { ...DEFAULT_UI_FILTERS, account: 'alice-main' })
     assert.equal(aliceOnly.length, 3)
 
-    // Status: beat (includes minimize competition with negative delta!)
-    const beats = filterExperiments(all, { ...DEFAULT_UI_FILTERS, status: 'beat' })
+    // Status: beat_sota (includes minimize competition with negative delta!)
+    const beats = filterExperiments(all, { ...DEFAULT_UI_FILTERS, status: 'beat_sota' })
     assert.deepEqual(
       beats.map((e) => e.id),
       ['sub:9000101', 'sub:9000103']
@@ -71,8 +79,8 @@ describe('RSI scoring, filtering, verdict mapping & status bar summary', () => {
       ['sub:9000102']
     )
 
-    // Status: pure_rsi
-    const pureRsi = filterExperiments(all, { ...DEFAULT_UI_FILTERS, status: 'pure_rsi' })
+    // Source: pure_rsi_container (orthogonal source dimension)
+    const pureRsi = filterExperiments(all, { ...DEFAULT_UI_FILTERS, source: 'pure_rsi_container' })
     assert.deepEqual(
       pureRsi.map((e) => e.id),
       ['sub:9000101', 'run:rsi-local-006']
@@ -240,7 +248,7 @@ describe('RSI scoring, filtering, verdict mapping & status bar summary', () => {
     // Filter normalization handles invalid values safely and defaults viewMode='grouped'
     assert.deepEqual(
       normalizeUiFilterState({ status: 'bogus', competition: '', search: '  hi  ' }),
-      { competition: 'all', account: 'all', status: 'all', search: 'hi', viewMode: 'grouped' }
+      { competition: 'all', account: 'all', status: 'all', source: 'all', lifecycle: 'all', search: 'hi', viewMode: 'grouped' }
     )
     assert.equal(normalizeUiFilterState({ viewMode: 'timeline' }).viewMode, 'timeline')
     assert.equal(normalizeUiFilterState({ viewMode: 'invalid' }).viewMode, 'grouped')
@@ -332,7 +340,7 @@ describe('RSI scoring, filtering, verdict mapping & status bar summary', () => {
     assert.equal(isCompetitionExpanded('a', 0, 4, { a: false }, DEFAULT_UI_FILTERS), false)
     assert.equal(isCompetitionExpanded('b', 1, 4, { b: true }, DEFAULT_UI_FILTERS), true)
     // Narrowed active filter (<= 2 matching groups) auto-expands all visible groups
-    const activeFilter = { ...DEFAULT_UI_FILTERS, status: 'beat' as const }
+    const activeFilter = { ...DEFAULT_UI_FILTERS, status: 'beat_sota' as const }
     assert.equal(isCompetitionExpanded('b', 1, 2, {}, activeFilter), true)
     assert.equal(isCompetitionExpanded('c', 2, 3, {}, activeFilter), false)
   })
@@ -401,5 +409,155 @@ describe('RSI scoring, filtering, verdict mapping & status bar summary', () => {
     const errorsOnly = buildStatusBarSummary(longContainerSnap, 'errors-only', DEFAULT_UI_FILTERS)
     assert.ok(errorsOnly.tooltip.length <= 256)
     assert.ok(errorsOnly.tooltip.endsWith('…'))
+  })
+
+  test('migrates legacy persisted filters (pure_rsi -> source=pure_rsi_container, beat -> beat_sota) losslessly', () => {
+    const migratedPure = normalizeUiFilterState({
+      competition: 'demo-spectral-2026',
+      account: 'alice-main',
+      status: 'pure_rsi',
+      search: 'gnn',
+      viewMode: 'timeline'
+    })
+    assert.deepEqual(migratedPure, {
+      competition: 'demo-spectral-2026',
+      account: 'alice-main',
+      status: 'all',
+      source: 'pure_rsi_container',
+      lifecycle: 'all',
+      search: 'gnn',
+      viewMode: 'timeline'
+    })
+
+    const migratedBeat = normalizeUiFilterState({ status: 'beat' })
+    assert.equal(migratedBeat.status, 'beat_sota')
+    assert.equal(migratedBeat.source, 'all')
+    assert.equal(migratedBeat.lifecycle, 'all')
+  })
+
+  test('filters orthogonally by status x source x lifecycle and infers expiry & Private LB fallbacks', () => {
+    const nowMs = Date.parse('2026-12-16T12:00:00Z')
+    const snap = SYNTHETIC_V040_SNAPSHOT
+    const dockerCtx = {
+      liveDockerAvailable: snap.liveDockerAvailable,
+      liveDockerContainers: snap.liveDockerContainers
+    }
+
+    // Orthogonal: status='beat_sota' + source='pure_rsi_container'
+    const beatPure = filterExperiments(
+      snap.experiments,
+      { ...DEFAULT_UI_FILTERS, status: 'beat_sota', source: 'pure_rsi_container' },
+      dockerCtx,
+      snap.competitions,
+      nowMs
+    )
+    assert.deepEqual(
+      beatPure.map((e) => e.id),
+      ['sub:v040-active-rsi', 'sub:enveda-priv-only']
+    )
+
+    // Orthogonal: source='manifest_submission' + lifecycle='expired'
+    const expiredManual = filterExperiments(
+      snap.experiments,
+      { ...DEFAULT_UI_FILTERS, source: 'manifest_submission', lifecycle: 'expired' },
+      dockerCtx,
+      snap.competitions,
+      nowMs
+    )
+    assert.deepEqual(
+      expiredManual.map((e) => e.id),
+      ['sub:enveda-dual-lb', 'sub:fallback-expired-exp']
+    )
+
+    // Orthogonal: source='local_experiment' + lifecycle='active'
+    const activeLocal = filterExperiments(
+      snap.experiments,
+      { ...DEFAULT_UI_FILTERS, source: 'local_experiment', lifecycle: 'active' },
+      dockerCtx,
+      snap.competitions,
+      nowMs
+    )
+    assert.deepEqual(
+      activeLocal.map((e) => e.id),
+      ['run:v040-active-local']
+    )
+
+    // Expiry inference: explicit false, explicit true, and deadline < now fallback
+    const [activeComp, envedaComp, fallbackComp] = snap.competitions
+    assert.equal(isCompetitionExpired(activeComp, nowMs), false)
+    assert.equal(formatDeadlineRemaining(activeComp, nowMs), '4d')
+    assert.equal(isCompetitionExpired(envedaComp, nowMs), true)
+    assert.equal(formatDeadlineRemaining(envedaComp, nowMs), null)
+    assert.equal(isCompetitionExpired(fallbackComp, nowMs), true)
+    assert.equal(
+      isCompetitionExpired({ competition_status: 'closed' }, nowMs),
+      true
+    )
+    // Old API missing expiry fields defaults to active (false)
+    assert.equal(isCompetitionExpired(SYNTHETIC_SNAPSHOT.competitions[0], nowMs), false)
+
+    // Private LB inference: explicit false, explicit true, and experiment-level fallback
+    assert.equal(hasCompetitionPrivateLb(activeComp, snap.experiments.filter((e) => e.competition === activeComp.slug)), false)
+    assert.equal(hasCompetitionPrivateLb(envedaComp, []), true)
+    assert.equal(
+      hasCompetitionPrivateLb(
+        fallbackComp,
+        snap.experiments.filter((e) => e.competition === fallbackComp.slug)
+      ),
+      true
+    )
+
+    // Dual ranks resolution
+    const envedaExp = snap.experiments.find((e) => e.id === 'sub:enveda-dual-lb')!
+    assert.equal(getExperimentPublicRank(envedaExp), 8)
+    assert.equal(getExperimentPrivateRank(envedaExp), 42)
+  })
+
+  test('partitions active vs expired competition groups, auto-expands expired section, and explains partial window empty state', () => {
+    const nowMs = Date.parse('2026-12-16T12:00:00Z')
+    const snap = SYNTHETIC_V040_SNAPSHOT
+
+    const groups = buildCompetitionGroups(snap, snap.experiments, DEFAULT_UI_FILTERS, nowMs)
+    const { active, expired } = partitionCompetitionGroups(groups)
+    assert.deepEqual(
+      active.map((g) => g.slug),
+      ['demo-active-2026']
+    )
+    assert.deepEqual(
+      expired.map((g) => g.slug),
+      ['demo-enveda-closed', 'demo-fallback-expired']
+    )
+
+    // Enveda group prefers main_best_private_score (0.400 #42) over all_own_best_private_score (0.415 #35)
+    const envedaGroup = expired.find((g) => g.slug === 'demo-enveda-closed')!
+    assert.equal(envedaGroup.hasPrivateLb, true)
+    assert.equal(envedaGroup.bestOwnPrivateScore, 0.4)
+    assert.equal(envedaGroup.bestOwnPrivateRank, 42)
+    assert.equal(envedaGroup.bestOwnScore, 0.544)
+    assert.equal(envedaGroup.bestOwnPublicRank, 8)
+
+    // Default collapsed unless manualOpen, lifecycle='expired', search hit, or direct expired competition selection
+    assert.equal(shouldExpandExpiredSection(expired, DEFAULT_UI_FILTERS, false), false)
+    assert.equal(shouldExpandExpiredSection(expired, DEFAULT_UI_FILTERS, true), true)
+    assert.equal(
+      shouldExpandExpiredSection(expired, { ...DEFAULT_UI_FILTERS, lifecycle: 'expired' }, false),
+      true
+    )
+    assert.equal(
+      shouldExpandExpiredSection(
+        expired,
+        { ...DEFAULT_UI_FILTERS, competition: 'demo-enveda-closed' },
+        false
+      ),
+      true
+    )
+    assert.equal(
+      shouldExpandExpiredSection(expired, { ...DEFAULT_UI_FILTERS, search: 'Enveda' }, false),
+      true
+    )
+
+    // Partial window empty state message explains global count vs returned window
+    const pendingHint = getEmptyWindowHint(snap, { ...DEFAULT_UI_FILTERS, status: 'pending' })
+    assert.equal(pendingHint, '当前近 6 条窗口内无命中（全量共 2 条）')
   })
 })

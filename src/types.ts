@@ -11,8 +11,15 @@ export type ExperimentStatusFilter =
   | 'running'
   | 'submitted'
   | 'pending'
-  | 'beat'
-  | 'pure_rsi'
+  | 'beat_sota'
+
+export type ExperimentSourceFilter =
+  | 'all'
+  | 'pure_rsi_container'
+  | 'manifest_submission'
+  | 'local_experiment'
+
+export type CompetitionLifecycleFilter = 'all' | 'active' | 'expired'
 
 export type BoardViewMode = 'grouped' | 'timeline'
 
@@ -82,7 +89,10 @@ export interface CompetitionAccountBest {
   account_role?: string | null
   account_label?: string | null
   best_public_score?: number | null
+  best_private_score?: number | null
   best_cv_score?: number | null
+  public_rank?: number | null
+  private_rank?: number | null
   submitted_count?: number
   total_count?: number
 }
@@ -109,6 +119,18 @@ export interface RsiCompetition {
   running_docker_names?: string[]
   zh_summary?: CompetitionZhSummary | null
   account_bests?: CompetitionAccountBest[]
+  deadline?: string | null
+  competition_status?: 'active' | 'closed' | 'unknown' | string | null
+  is_expired?: boolean | null
+  team_count?: number | null
+  awards_medals?: boolean | null
+  has_private_lb?: boolean | null
+  main_best_private_score?: number | null
+  main_best_private_rank?: number | null
+  main_best_public_rank?: number | null
+  all_own_best_private_score?: number | null
+  all_own_best_private_account?: string | null
+  all_own_best_private_rank?: number | null
 }
 
 export interface RsiSummary {
@@ -159,6 +181,8 @@ export interface RsiExperiment {
   delta_open_sota: number | null
   sota_verdict: SotaVerdict
   rank: number | null
+  public_rank?: number | null
+  private_rank?: number | null
   total_teams: number | null
   status: string
   is_opensota_derived: boolean
@@ -214,6 +238,8 @@ export interface UiFilterState {
   competition: string
   account: string
   status: ExperimentStatusFilter
+  source: ExperimentSourceFilter
+  lifecycle: CompetitionLifecycleFilter
   search: string
   viewMode: BoardViewMode
 }
@@ -228,8 +254,19 @@ export interface CompetitionGroup {
   accountBests: CompetitionAccountBest[]
   latestTimestampMs: number
   bestOwnScore: number | null
+  bestOwnPrivateScore: number | null
+  bestOwnPrivateAccount: string | null
+  bestOwnPrivateRank: number | null
+  bestOwnPublicRank: number | null
+  hasPrivateLb: boolean
+  isExpired: boolean
   deltaOpenSota: number | null
   verdict: SotaVerdict
+}
+
+export interface CompetitionGroupPartition {
+  active: CompetitionGroup[]
+  expired: CompetitionGroup[]
 }
 
 export interface KpiCounts {

@@ -12,19 +12,35 @@
 
   const STATUS_FILTERS = [
     { value: 'all', label: '全部' },
-    { value: 'running', label: '仅在跑' },
+    { value: 'running', label: '在跑' },
     { value: 'submitted', label: '已提交' },
     { value: 'pending', label: '计分中' },
-    { value: 'beat', label: '超 SOTA' },
-    { value: 'pure_rsi', label: '纯 RSI' }
+    { value: 'beat_sota', label: '超 SOTA' }
+  ]
+
+  const SOURCE_FILTERS = [
+    { value: 'all', label: '全部' },
+    { value: 'pure_rsi_container', label: '自主容器' },
+    { value: 'manifest_submission', label: '手动提交' },
+    { value: 'local_experiment', label: '本地实验' }
+  ]
+
+  const LIFECYCLE_FILTERS = [
+    { value: 'all', label: '全部' },
+    { value: 'active', label: '进行中' },
+    { value: 'expired', label: '已结束' }
   ]
 
   const VALID_STATUS = new Set(STATUS_FILTERS.map((s) => s.value))
+  const VALID_SOURCE = new Set(SOURCE_FILTERS.map((s) => s.value))
+  const VALID_LIFECYCLE = new Set(LIFECYCLE_FILTERS.map((s) => s.value))
 
   const DEFAULT_FILTERS = {
     competition: 'all',
     account: 'all',
     status: 'all',
+    source: 'all',
+    lifecycle: 'all',
     search: '',
     viewMode: 'grouped'
   }
@@ -49,6 +65,39 @@
     return raw === 'timeline' ? 'timeline' : 'grouped'
   }
 
+  function normalizeFilterState(raw) {
+    if (!raw || typeof raw !== 'object') return { ...DEFAULT_FILTERS }
+    const competition =
+      typeof raw.competition === 'string' && raw.competition.trim()
+        ? raw.competition.trim().slice(0, 128)
+        : 'all'
+    const account =
+      typeof raw.account === 'string' && raw.account.trim()
+        ? raw.account.trim().slice(0, 128)
+        : 'all'
+    const statusRaw = typeof raw.status === 'string' ? raw.status.trim() : 'all'
+    const sourceRaw = typeof raw.source === 'string' ? raw.source.trim() : 'all'
+    const lifecycleRaw = typeof raw.lifecycle === 'string' ? raw.lifecycle.trim() : 'all'
+
+    let source = VALID_SOURCE.has(sourceRaw) ? sourceRaw : 'all'
+    let status = 'all'
+    if (statusRaw === 'pure_rsi') {
+      status = 'all'
+      if (source === 'all') {
+        source = 'pure_rsi_container'
+      }
+    } else if (statusRaw === 'beat') {
+      status = 'beat_sota'
+    } else if (VALID_STATUS.has(statusRaw)) {
+      status = statusRaw
+    }
+
+    const lifecycle = VALID_LIFECYCLE.has(lifecycleRaw) ? lifecycleRaw : 'all'
+    const search = typeof raw.search === 'string' ? raw.search.trim().slice(0, 128) : ''
+    const viewMode = normalizeViewMode(raw.viewMode)
+    return { competition, account, status, source, lifecycle, search, viewMode }
+  }
+
   function loadPrefs(storage) {
     const store = storage || (typeof localStorage !== 'undefined' ? localStorage : null)
     if (!store) return { ...DEFAULT_FILTERS }
@@ -57,12 +106,10 @@
       if (!raw) return { ...DEFAULT_FILTERS }
       const parsed = JSON.parse(raw)
       if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_FILTERS }
+      const normalized = normalizeFilterState(parsed)
       return {
-        competition: typeof parsed.competition === 'string' && parsed.competition ? parsed.competition : 'all',
-        account: typeof parsed.account === 'string' && parsed.account ? parsed.account : 'all',
-        status: VALID_STATUS.has(parsed.status) ? parsed.status : 'all',
-        search: '',
-        viewMode: normalizeViewMode(parsed.viewMode)
+        ...normalized,
+        search: ''
       }
     } catch {
       return { ...DEFAULT_FILTERS }
@@ -73,13 +120,16 @@
     const store = storage || (typeof localStorage !== 'undefined' ? localStorage : null)
     if (!store) return
     try {
+      const normalized = normalizeFilterState(prefs)
       store.setItem(
         PREFS_STORAGE_KEY,
         JSON.stringify({
-          competition: prefs.competition || 'all',
-          account: prefs.account || 'all',
-          status: VALID_STATUS.has(prefs.status) ? prefs.status : 'all',
-          viewMode: normalizeViewMode(prefs.viewMode)
+          competition: normalized.competition,
+          account: normalized.account,
+          status: normalized.status,
+          source: normalized.source,
+          lifecycle: normalized.lifecycle,
+          viewMode: normalized.viewMode
         })
       )
     } catch {
@@ -182,6 +232,81 @@
     }
   }
 
+  function isCompetitionExpired(comp, nowMs) {
+    if (!comp) return false
+    if (typeof comp.is_expired === 'boolean') return comp.is_expired
+    if (typeof comp.competition_status === 'string') {
+      const st = comp.competition_status.trim().toLowerCase()
+      if (st === 'closed' || st === 'expired' || st === 'ended') return true
+    }
+    if (typeof comp.deadline === 'string' && comp.deadline.trim()) {
+      const dl = Date.parse(comp.deadline)
+      const now = typeof nowMs === 'number' ? nowMs : Date.now()
+      if (Number.isFinite(dl) && dl < now) return true
+    }
+    return false
+  }
+
+  function formatDeadlineRemaining(comp, nowMs) {
+    const now = typeof nowMs === 'number' ? nowMs : Date.now()
+    if (!comp || isCompetitionExpired(comp, now)) return null
+    if (typeof comp.deadline !== 'string' || !comp.deadline.trim()) return null
+    const dl = Date.parse(comp.deadline)
+    if (!Number.isFinite(dl)) return null
+    const diffMs = dl - now
+    if (diffMs <= 0) return null
+    const dayMs = 86400000
+    if (diffMs < dayMs) return '<1d'
+    return `${Math.floor(diffMs / dayMs)}d`
+  }
+
+  function hasCompetitionPrivateLb(comp, compExperiments) {
+    if (comp && comp.has_private_lb === true) return true
+    if (
+      comp &&
+      ((typeof comp.main_best_private_score === 'number' && Number.isFinite(comp.main_best_private_score)) ||
+        (typeof comp.all_own_best_private_score === 'number' && Number.isFinite(comp.all_own_best_private_score)))
+    ) {
+      return true
+    }
+    if (comp && Array.isArray(comp.account_bests)) {
+      for (let i = 0; i < comp.account_bests.length; i += 1) {
+        const ab = comp.account_bests[i]
+        if (ab && typeof ab.best_private_score === 'number' && Number.isFinite(ab.best_private_score)) {
+          return true
+        }
+      }
+    }
+    if (Array.isArray(compExperiments)) {
+      for (let i = 0; i < compExperiments.length; i += 1) {
+        const exp = compExperiments[i]
+        if (exp && typeof exp.private_score === 'number' && Number.isFinite(exp.private_score)) {
+          return true
+        }
+      }
+    }
+    return false
+  }
+
+  function getExperimentPublicRank(exp) {
+    if (!exp) return null
+    if (typeof exp.public_rank === 'number' && Number.isFinite(exp.public_rank)) {
+      return exp.public_rank
+    }
+    if (typeof exp.rank === 'number' && Number.isFinite(exp.rank)) {
+      return exp.rank
+    }
+    return null
+  }
+
+  function getExperimentPrivateRank(exp) {
+    if (!exp) return null
+    if (typeof exp.private_rank === 'number' && Number.isFinite(exp.private_rank)) {
+      return exp.private_rank
+    }
+    return null
+  }
+
   function isPendingExperiment(exp) {
     return String(exp.status || '').toLowerCase() === 'pending' || exp.sota_verdict === 'pending'
   }
@@ -192,6 +317,14 @@
       Boolean(exp.harness_id) ||
       Boolean(exp.brain_model)
     )
+  }
+
+  function matchesSourceFilter(exp, source) {
+    if (!source || source === 'all') return true
+    if (source === 'pure_rsi_container') return isPureRsiExperiment(exp)
+    if (source === 'manifest_submission') return exp.source_type === 'manifest_submission'
+    if (source === 'local_experiment') return exp.source_type === 'local_experiment'
+    return true
   }
 
   function isSubmittedExperiment(exp) {
@@ -249,35 +382,13 @@
     return tokens.every((tok) => haystack.includes(tok))
   }
 
-  function countActiveRunningDocker(snap, filters) {
-    if (!snap || !snap.liveDockerAvailable) return 0
-    if (!hasActiveFilters(filters)) {
-      return Number(snap.runningDockerCount || 0)
-    }
-    const containers = Array.isArray(snap.liveDockerContainers) ? snap.liveDockerContainers : []
-    if (containers.length > 0) {
-      return containers.filter((container) => {
-        if (filters.competition !== 'all' && container.competition !== filters.competition) {
-          return false
-        }
-        if (filters.search && !matchesDockerContainerSearch(container, filters.search)) {
-          return false
-        }
-        return true
-      }).length
-    }
-    if (filters.competition !== 'all' && Array.isArray(snap.competitions)) {
-      const comp = snap.competitions.find((c) => c.slug === filters.competition)
-      return comp && typeof comp.running_docker_count === 'number' ? comp.running_docker_count : 0
-    }
-    return Number(snap.runningDockerCount || 0)
-  }
-
   function hasActiveFilters(filters) {
     return (
       (filters.competition && filters.competition !== 'all') ||
       (filters.account && filters.account !== 'all') ||
       (filters.status && filters.status !== 'all') ||
+      (filters.source && filters.source !== 'all') ||
+      (filters.lifecycle && filters.lifecycle !== 'all') ||
       Boolean(filters.search && filters.search.trim())
     )
   }
@@ -287,8 +398,54 @@
     if (filters.competition && filters.competition !== 'all') n += 1
     if (filters.account && filters.account !== 'all') n += 1
     if (filters.status && filters.status !== 'all') n += 1
+    if (filters.source && filters.source !== 'all') n += 1
+    if (filters.lifecycle && filters.lifecycle !== 'all') n += 1
     if (filters.search && filters.search.trim()) n += 1
     return n
+  }
+
+  function countActiveRunningDocker(snap, filters, nowMs) {
+    if (!snap || !snap.liveDockerAvailable) return 0
+    const normFilters = normalizeFilterState(filters)
+    if (!hasActiveFilters(normFilters)) {
+      return Number(snap.runningDockerCount || 0)
+    }
+    const now = typeof nowMs === 'number' ? nowMs : Date.now()
+    const compMap = new Map()
+    if (Array.isArray(snap.competitions)) {
+      for (let i = 0; i < snap.competitions.length; i += 1) {
+        const c = snap.competitions[i]
+        if (c && c.slug) compMap.set(c.slug, c)
+      }
+    }
+    const containers = Array.isArray(snap.liveDockerContainers) ? snap.liveDockerContainers : []
+    if (containers.length > 0) {
+      return containers.filter((container) => {
+        if (normFilters.competition !== 'all' && container.competition !== normFilters.competition) {
+          return false
+        }
+        if (normFilters.lifecycle !== 'all') {
+          const comp = container.competition ? compMap.get(container.competition) : null
+          const expired = isCompetitionExpired(comp, now)
+          if (normFilters.lifecycle === 'active' && expired) return false
+          if (normFilters.lifecycle === 'expired' && !expired) return false
+        }
+        if (normFilters.search && !matchesDockerContainerSearch(container, normFilters.search)) {
+          return false
+        }
+        return true
+      }).length
+    }
+    if (normFilters.competition !== 'all') {
+      const comp = compMap.get(normFilters.competition)
+      if (normFilters.lifecycle !== 'all') {
+        const expired = isCompetitionExpired(comp, now)
+        if (normFilters.lifecycle === 'active' && expired) return 0
+        if (normFilters.lifecycle === 'expired' && !expired) return 0
+      }
+      return comp && typeof comp.running_docker_count === 'number' ? comp.running_docker_count : 0
+    }
+    return Number(snap.runningDockerCount || 0)
   }
 
   function matchesSearch(exp, query, compZhSummary) {
@@ -325,34 +482,43 @@
     return tokens.every((tok) => haystack.includes(tok))
   }
 
-  function filterExperiments(experiments, filters, dockerCtx, competitions) {
+  function filterExperiments(experiments, filters, dockerCtx, competitions, nowMs) {
     const list = Array.isArray(experiments) ? experiments : []
+    const normFilters = normalizeFilterState(filters)
+    const now = typeof nowMs === 'number' ? nowMs : Date.now()
     const liveAvailable = Boolean(dockerCtx && dockerCtx.liveDockerAvailable)
     const liveContainers = dockerCtx && dockerCtx.liveDockerContainers
-    const compZhMap = new Map()
+    const compMap = new Map()
     if (Array.isArray(competitions)) {
       for (let i = 0; i < competitions.length; i += 1) {
         const comp = competitions[i]
-        if (comp && comp.slug && comp.zh_summary) {
-          compZhMap.set(comp.slug, comp.zh_summary)
+        if (comp && comp.slug) {
+          compMap.set(comp.slug, comp)
         }
       }
     }
 
     return list.filter((exp) => {
-      if (filters.competition !== 'all' && exp.competition !== filters.competition) return false
-      if (filters.account !== 'all' && (exp.account || '') !== filters.account) return false
+      if (normFilters.competition !== 'all' && exp.competition !== normFilters.competition) return false
+      if (normFilters.lifecycle !== 'all') {
+        const comp = compMap.get(exp.competition)
+        const expired = isCompetitionExpired(comp, now)
+        if (normFilters.lifecycle === 'active' && expired) return false
+        if (normFilters.lifecycle === 'expired' && !expired) return false
+      }
+      if (normFilters.account !== 'all' && (exp.account || '') !== normFilters.account) return false
       if (
-        filters.status === 'running' &&
+        normFilters.status === 'running' &&
         !isLiveRunningExperiment(exp, liveContainers, liveAvailable)
       ) {
         return false
       }
-      if (filters.status === 'submitted' && !isSubmittedExperiment(exp)) return false
-      if (filters.status === 'pending' && !isPendingExperiment(exp)) return false
-      if (filters.status === 'beat' && exp.sota_verdict !== 'beat') return false
-      if (filters.status === 'pure_rsi' && !isPureRsiExperiment(exp)) return false
-      if (filters.search && !matchesSearch(exp, filters.search, compZhMap.get(exp.competition))) {
+      if (normFilters.status === 'submitted' && !isSubmittedExperiment(exp)) return false
+      if (normFilters.status === 'pending' && !isPendingExperiment(exp)) return false
+      if (normFilters.status === 'beat_sota' && exp.sota_verdict !== 'beat') return false
+      if (normFilters.source !== 'all' && !matchesSourceFilter(exp, normFilters.source)) return false
+      const compZh = compMap.get(exp.competition) ? compMap.get(exp.competition).zh_summary : null
+      if (normFilters.search && !matchesSearch(exp, normFilters.search, compZh)) {
         return false
       }
       return true
@@ -360,7 +526,8 @@
   }
 
   function computeKpiCounts(filtered, summary, filters, runningDockerCount) {
-    if (!hasActiveFilters(filters) && summary) {
+    const normFilters = normalizeFilterState(filters)
+    if (!hasActiveFilters(normFilters) && summary) {
       return {
         total: Number(summary.total || 0),
         submitted: Number(summary.submitted || 0),
@@ -416,14 +583,24 @@
     return direction === 'minimize' ? a - b : b - a
   }
 
-  function sortAccountBests(items, direction) {
+  function sortAccountBests(items, direction, preferPrivate) {
     return [...items].sort((a, b) => {
       const aMain = a.account_role === 'main' ? 1 : 0
       const bMain = b.account_role === 'main' ? 1 : 0
       if (aMain !== bMain) return bMain - aMain
 
+      if (preferPrivate) {
+        const privCmp = compareScoreBetter(a.best_private_score, b.best_private_score, direction)
+        if (privCmp !== 0) return privCmp
+      }
+
       const pubCmp = compareScoreBetter(a.best_public_score, b.best_public_score, direction)
       if (pubCmp !== 0) return pubCmp
+
+      if (!preferPrivate) {
+        const privCmp = compareScoreBetter(a.best_private_score, b.best_private_score, direction)
+        if (privCmp !== 0) return privCmp
+      }
 
       const cvCmp = compareScoreBetter(a.best_cv_score, b.best_cv_score, direction)
       if (cvCmp !== 0) return cvCmp
@@ -438,7 +615,7 @@
     })
   }
 
-  function computeCompetitionAccountBests(competition, experiments) {
+  function computeCompetitionAccountBests(competition, experiments, preferPrivate) {
     const byAccount = new Map()
     const direction = competition.direction === 'minimize' ? 'minimize' : 'maximize'
     for (let i = 0; i < experiments.length; i += 1) {
@@ -453,7 +630,10 @@
           account_role: exp.account_role || 'test',
           account_label: exp.account_label || (exp.account_role === 'main' ? '主号' : '测试号'),
           best_public_score: null,
+          best_private_score: null,
           best_cv_score: null,
+          public_rank: null,
+          private_rank: null,
           submitted_count: 0,
           total_count: 0
         }
@@ -469,20 +649,27 @@
       }
       if (typeof exp.public_score === 'number' && isBetterScore(exp.public_score, entry.best_public_score, direction)) {
         entry.best_public_score = exp.public_score
+        const pubRank = getExperimentPublicRank(exp)
+        if (pubRank !== null) entry.public_rank = pubRank
+      }
+      if (typeof exp.private_score === 'number' && isBetterScore(exp.private_score, entry.best_private_score, direction)) {
+        entry.best_private_score = exp.private_score
+        const privRank = getExperimentPrivateRank(exp)
+        if (privRank !== null) entry.private_rank = privRank
       }
       if (typeof exp.cv_score === 'number' && isBetterScore(exp.cv_score, entry.best_cv_score, direction)) {
         entry.best_cv_score = exp.cv_score
       }
     }
-    return sortAccountBests(Array.from(byAccount.values()), direction)
+    return sortAccountBests(Array.from(byAccount.values()), direction, Boolean(preferPrivate))
   }
 
-  function resolveCompetitionAccountBests(competition, allExperiments) {
+  function resolveCompetitionAccountBests(competition, allExperiments, preferPrivate) {
     const direction = competition.direction === 'minimize' ? 'minimize' : 'maximize'
     if (Array.isArray(competition.account_bests) && competition.account_bests.length > 0) {
-      return sortAccountBests(competition.account_bests, direction)
+      return sortAccountBests(competition.account_bests, direction, Boolean(preferPrivate))
     }
-    return computeCompetitionAccountBests(competition, allExperiments)
+    return computeCompetitionAccountBests(competition, allExperiments, Boolean(preferPrivate))
   }
 
   function computeCompetitionVerdict(bestOwnScore, openSotaScore, direction, pendingCount) {
@@ -505,7 +692,9 @@
     return { deltaOpenSota: null, verdict: 'local_only' }
   }
 
-  function buildCompetitionGroups(snap, filteredExperiments, filters) {
+  function buildCompetitionGroups(snap, filteredExperiments, filters, nowMs) {
+    const normFilters = normalizeFilterState(filters)
+    const now = typeof nowMs === 'number' ? nowMs : Date.now()
     const allExperiments = Array.isArray(snap.experiments) ? snap.experiments : []
     const allExpsByComp = new Map()
     for (let i = 0; i < allExperiments.length; i += 1) {
@@ -564,7 +753,7 @@
       }
     }
 
-    const activeFilters = hasActiveFilters(filters)
+    const activeFilters = hasActiveFilters(normFilters)
     const groups = []
 
     compMap.forEach((comp, slug) => {
@@ -574,6 +763,10 @@
       const runningDockerCount = snap.liveDockerAvailable
         ? Math.max(Number(comp.running_docker_count || 0), dockers.length)
         : 0
+
+      const expired = isCompetitionExpired(comp, now)
+      if (normFilters.lifecycle === 'active' && expired) return
+      if (normFilters.lifecycle === 'expired' && !expired) return
 
       if (activeFilters) {
         if (matched.length === 0) return
@@ -599,12 +792,76 @@
             ? comp.main_best_score
             : null
 
+      let bestOwnPublicRank =
+        typeof comp.main_best_public_rank === 'number' && Number.isFinite(comp.main_best_public_rank)
+          ? comp.main_best_public_rank
+          : null
+
       const direction = comp.direction === 'minimize' ? 'minimize' : 'maximize'
       if (bestOwnScore === null) {
         for (let i = 0; i < allForComp.length; i += 1) {
           const exp = allForComp[i]
           if (typeof exp.public_score === 'number' && isBetterScore(exp.public_score, bestOwnScore, direction)) {
             bestOwnScore = exp.public_score
+            const pubRank = getExperimentPublicRank(exp)
+            if (pubRank !== null) bestOwnPublicRank = pubRank
+          }
+        }
+      }
+
+      const hasPrivateLb = hasCompetitionPrivateLb(comp, allForComp)
+      const accountBests = resolveCompetitionAccountBests(comp, allForComp, hasPrivateLb)
+
+      let bestOwnPrivateScore = null
+      let bestOwnPrivateRank = null
+      let bestOwnPrivateAccount = null
+
+      if (
+        typeof comp.main_best_private_score === 'number' &&
+        Number.isFinite(comp.main_best_private_score)
+      ) {
+        bestOwnPrivateScore = comp.main_best_private_score
+        bestOwnPrivateRank =
+          typeof comp.main_best_private_rank === 'number' && Number.isFinite(comp.main_best_private_rank)
+            ? comp.main_best_private_rank
+            : null
+        const mainAcct = accountBests.find((ab) => ab.account_role === 'main')
+        bestOwnPrivateAccount = mainAcct ? mainAcct.account : null
+      } else if (
+        typeof comp.all_own_best_private_score === 'number' &&
+        Number.isFinite(comp.all_own_best_private_score)
+      ) {
+        bestOwnPrivateScore = comp.all_own_best_private_score
+        bestOwnPrivateRank =
+          typeof comp.all_own_best_private_rank === 'number' &&
+          Number.isFinite(comp.all_own_best_private_rank)
+            ? comp.all_own_best_private_rank
+            : null
+        bestOwnPrivateAccount = comp.all_own_best_private_account || null
+      } else if (hasPrivateLb) {
+        for (let i = 0; i < allForComp.length; i += 1) {
+          const exp = allForComp[i]
+          if (exp.account_role !== 'main') continue
+          if (
+            typeof exp.private_score === 'number' &&
+            isBetterScore(exp.private_score, bestOwnPrivateScore, direction)
+          ) {
+            bestOwnPrivateScore = exp.private_score
+            bestOwnPrivateRank = getExperimentPrivateRank(exp)
+            bestOwnPrivateAccount = exp.account || null
+          }
+        }
+        if (bestOwnPrivateScore === null) {
+          for (let i = 0; i < allForComp.length; i += 1) {
+            const exp = allForComp[i]
+            if (
+              typeof exp.private_score === 'number' &&
+              isBetterScore(exp.private_score, bestOwnPrivateScore, direction)
+            ) {
+              bestOwnPrivateScore = exp.private_score
+              bestOwnPrivateRank = getExperimentPrivateRank(exp)
+              bestOwnPrivateAccount = exp.account || null
+            }
           }
         }
       }
@@ -623,15 +880,24 @@
         allExperimentsCount: Math.max(Number(comp.count || 0), allForComp.length),
         runningDockerCount,
         dockerContainers: dockers,
-        accountBests: resolveCompetitionAccountBests(comp, allForComp),
+        accountBests,
         latestTimestampMs: latestTs,
         bestOwnScore,
+        bestOwnPrivateScore,
+        bestOwnPrivateAccount,
+        bestOwnPrivateRank,
+        bestOwnPublicRank,
+        hasPrivateLb,
+        isExpired: expired,
         deltaOpenSota: verdictRes.deltaOpenSota,
         verdict: verdictRes.verdict
       })
     })
 
     groups.sort((a, b) => {
+      if (a.isExpired !== b.isExpired) {
+        return a.isExpired ? 1 : -1
+      }
       if (a.runningDockerCount !== b.runningDockerCount) {
         return b.runningDockerCount - a.runningDockerCount
       }
@@ -647,14 +913,76 @@
     return groups
   }
 
+  function partitionCompetitionGroups(groups) {
+    const active = []
+    const expired = []
+    for (let i = 0; i < groups.length; i += 1) {
+      if (groups[i].isExpired) expired.push(groups[i])
+      else active.push(groups[i])
+    }
+    return { active, expired }
+  }
+
+  function shouldExpandExpiredSection(expiredGroups, filters, manualOpen) {
+    if (!Array.isArray(expiredGroups) || expiredGroups.length === 0) return false
+    const normFilters = normalizeFilterState(filters)
+    if (normFilters.lifecycle === 'expired') return true
+    if (
+      normFilters.competition !== 'all' &&
+      expiredGroups.some((g) => g.slug === normFilters.competition)
+    ) {
+      return true
+    }
+    if (normFilters.search.trim().length > 0) return true
+    return Boolean(manualOpen)
+  }
+
   function isCompetitionExpanded(slug, index, totalGroups, openCompetitions, filters) {
     if (openCompetitions && Object.prototype.hasOwnProperty.call(openCompetitions, slug)) {
       return Boolean(openCompetitions[slug])
     }
-    if (hasActiveFilters(filters) && totalGroups <= 2) {
+    if (hasActiveFilters(normalizeFilterState(filters)) && totalGroups <= 2) {
       return true
     }
     return index === 0
+  }
+
+  function getEmptyWindowHint(snap, filters) {
+    const normFilters = normalizeFilterState(filters)
+    const returned = Array.isArray(snap.experiments) ? snap.experiments.length : 0
+    const summary = snap.summary || {}
+    const total = Math.max(returned, Number(summary.total || returned))
+    if (total <= returned) {
+      return '当前筛选条件下暂无匹配实验'
+    }
+
+    let globalMatchCount = 0
+    if (!normFilters.search.trim()) {
+      if (normFilters.status === 'pending' && Number(summary.pending || 0) > 0) {
+        globalMatchCount = Number(summary.pending)
+      } else if (normFilters.status === 'beat_sota' && Number(summary.beats_opensota || 0) > 0) {
+        globalMatchCount = Number(summary.beats_opensota)
+      } else if (normFilters.status === 'submitted' && Number(summary.submitted || 0) > 0) {
+        globalMatchCount = Number(summary.submitted)
+      } else if (normFilters.source !== 'all') {
+        const bySrc = Number((summary.by_source && summary.by_source[normFilters.source]) || 0)
+        if (normFilters.source === 'pure_rsi_container') {
+          globalMatchCount = Math.max(bySrc, Number(summary.pure_rsi_runs || 0))
+        } else {
+          globalMatchCount = bySrc
+        }
+      } else if (normFilters.account !== 'all') {
+        globalMatchCount = Number((summary.by_account && summary.by_account[normFilters.account]) || 0)
+      } else if (normFilters.competition !== 'all' && Array.isArray(snap.competitions)) {
+        const comp = snap.competitions.find((c) => c && c.slug === normFilters.competition)
+        globalMatchCount = Number((comp && comp.count) || 0)
+      }
+    }
+
+    if (globalMatchCount > 0) {
+      return `当前近 ${returned} 条窗口内无命中（全量共 ${globalMatchCount} 条）`
+    }
+    return `当前近 ${returned} 条窗口内无命中（全量共 ${total} 条）`
   }
 
   function formatCompactTime(iso, nowMs) {
@@ -690,25 +1018,52 @@
     return `${title.slice(0, 17)}…`
   }
 
-  function formatCompetitionOptionLabel(comp) {
+  function formatCompetitionOptionLabel(comp, nowMs, expired) {
     const title = comp.title || comp.slug
     const parts = [`${title} (${comp.count})`]
+    const privBest =
+      typeof comp.main_best_private_score === 'number' && Number.isFinite(comp.main_best_private_score)
+        ? comp.main_best_private_score
+        : typeof comp.all_own_best_private_score === 'number' && Number.isFinite(comp.all_own_best_private_score)
+          ? comp.all_own_best_private_score
+          : null
     const ownBest =
       comp.all_own_best_score !== null && comp.all_own_best_score !== undefined
         ? comp.all_own_best_score
         : comp.main_best_score
-    if (ownBest !== null && ownBest !== undefined && comp.open_sota_score !== null && comp.open_sota_score !== undefined) {
-      parts.push(`${formatCompactScore(ownBest)} vs OS ${formatCompactScore(comp.open_sota_score)}`)
+    if (privBest !== null) {
+      parts.push(`Priv ${formatCompactScore(privBest)}`)
+    } else if (ownBest !== null && ownBest !== undefined && comp.open_sota_score !== null && comp.open_sota_score !== undefined) {
+      parts.push(`Pub ${formatCompactScore(ownBest)} vs OS ${formatCompactScore(comp.open_sota_score)}`)
     } else if (ownBest !== null && ownBest !== undefined) {
-      parts.push(`最优 ${formatCompactScore(ownBest)}`)
+      parts.push(`Pub ${formatCompactScore(ownBest)}`)
     } else if (comp.open_sota_score !== null && comp.open_sota_score !== undefined) {
       parts.push(`OS ${formatCompactScore(comp.open_sota_score)}`)
     }
-    const runningCount = Number(comp.running_docker_count || 0)
-    if (Number.isFinite(runningCount) && runningCount > 0) {
-      parts.push(`${runningCount}容器`)
+    if (expired) {
+      parts.push('已结')
+    } else {
+      const rem = formatDeadlineRemaining(comp, nowMs)
+      if (rem) parts.push(rem)
+      const runningCount = Number(comp.running_docker_count || 0)
+      if (Number.isFinite(runningCount) && runningCount > 0) {
+        parts.push(`${runningCount}容器`)
+      }
     }
     return parts.join(' · ')
+  }
+
+  function formatScoreWithRank(score, rank, totalTeams) {
+    const hasScore = typeof score === 'number' && Number.isFinite(score)
+    const hasRank = typeof rank === 'number' && Number.isFinite(rank)
+    if (!hasScore && !hasRank) return null
+    const rankStr = hasRank
+      ? `#${rank}${totalTeams ? `/${totalTeams}` : ''}`
+      : ''
+    if (hasScore && hasRank) {
+      return `${formatCompactScore(score)} (${rankStr})`
+    }
+    return hasScore ? formatCompactScore(score) : rankStr
   }
 
   function getRowStatusMeta(exp, liveDockerContainers, liveDockerAvailable) {
@@ -791,7 +1146,7 @@
   function renderDockerRow(c, filters, activeDockerContainer, opts) {
     const scoped = Boolean(opts && opts.scoped)
     const morphKey = opts && opts.morphKey ? opts.morphKey : `docker:${c.container_name}`
-    const compLabel = c.competition_title || c.competition || '未关联赛题'
+    const compLabel = c.competition_title || c.competition || '未知赛题'
     const stageBadge = formatDockerStageBadge(c)
     const modelsText = formatDockerModels(c)
     const uptimeText = c.uptime || c.status_text || ''
@@ -877,34 +1232,46 @@
   }
 
   function buildFilterSyncPayload(uiState) {
-    return {
-      competition: uiState.competition || 'all',
-      account: uiState.account || 'all',
-      status: VALID_STATUS.has(uiState.status) ? uiState.status : 'all',
-      search: String(uiState.search || '').trim(),
-      viewMode: normalizeViewMode(uiState.viewMode)
-    }
+    return normalizeFilterState(uiState)
   }
 
-  function renderAccountBestsRow(prefixKey, accountBests, filters) {
+  function renderAccountBestsRow(prefixKey, accountBests, filters, hasPrivateLb) {
     if (!Array.isArray(accountBests) || accountBests.length === 0) return ''
+    const showPrivate = Boolean(hasPrivateLb)
     const pillsHtml = accountBests
       .map((item) => {
         const isMain = item.account_role === 'main'
         const isActive = filters.account === item.account
         const roleShort = isMain ? '主' : '测'
-        const hasPub = item.best_public_score !== null && item.best_public_score !== undefined
-        const hasCv = item.best_cv_score !== null && item.best_cv_score !== undefined
-        const scoreText = hasPub
-          ? `LB ${formatCompactScore(item.best_public_score)}`
-          : hasCv
-            ? `CV ${formatCompactScore(item.best_cv_score)}`
-            : '—'
+        const hasPub = typeof item.best_public_score === 'number' && Number.isFinite(item.best_public_score)
+        const hasPriv = typeof item.best_private_score === 'number' && Number.isFinite(item.best_private_score)
+        const hasCv = typeof item.best_cv_score === 'number' && Number.isFinite(item.best_cv_score)
+        const pubRank = typeof item.public_rank === 'number' && Number.isFinite(item.public_rank) ? item.public_rank : null
+        const privRank = typeof item.private_rank === 'number' && Number.isFinite(item.private_rank) ? item.private_rank : null
+
+        let scoreHtml = ''
+        if (showPrivate && hasPriv) {
+          const privLabel = `Priv ${formatCompactScore(item.best_private_score)}${privRank !== null ? ` #${privRank}` : ''}`
+          const pubSub = hasPub ? `<span class="rsi-acct-best-pub mono">Pub ${escapeHtml(formatCompactScore(item.best_public_score))}</span>` : ''
+          scoreHtml = `<span class="rsi-acct-best-score mono">${escapeHtml(privLabel)}</span>${pubSub}`
+        } else if (hasPub) {
+          scoreHtml = `<span class="rsi-acct-best-score mono">Pub ${escapeHtml(formatCompactScore(item.best_public_score))}</span>`
+        } else if (hasCv) {
+          scoreHtml = `<span class="rsi-acct-best-score mono">CV ${escapeHtml(formatCompactScore(item.best_cv_score))}</span>`
+        } else {
+          scoreHtml = '<span class="rsi-acct-best-score mono">—</span>'
+        }
+
         const subCnt = Number(item.submitted_count || 0)
         const totCnt = Number(item.total_count || 0)
         const cntText = `${subCnt}/${totCnt}`
         const tipParts = [`${item.account} (${item.account_label || (isMain ? '主号' : '测试号')})`]
-        if (hasPub) tipParts.push(`最优 LB ${formatCompactScore(item.best_public_score)}`)
+        if (hasPriv) {
+          tipParts.push(`最优 Priv ${formatCompactScore(item.best_private_score)}${privRank !== null ? ` (#${privRank})` : ''}`)
+        }
+        if (hasPub) {
+          tipParts.push(`最优 Pub ${formatCompactScore(item.best_public_score)}${pubRank !== null ? ` (#${pubRank})` : ''}`)
+        }
         if (hasCv) tipParts.push(`最优 CV ${formatCompactScore(item.best_cv_score)}`)
         tipParts.push(`已提交 ${subCnt} / 共 ${totCnt}（点击筛选该账号）`)
 
@@ -919,7 +1286,7 @@
           >
             <span class="rsi-role-muted">${roleShort}</span>
             <span class="rsi-acct-best-name">${escapeHtml(item.account)}</span>
-            <span class="rsi-acct-best-score mono">${escapeHtml(scoreText)}</span>
+            ${scoreHtml}
             <span class="rsi-acct-best-cnt mono">${escapeHtml(cntText)}</span>
           </button>
         `
@@ -933,9 +1300,11 @@
     `
   }
 
-  function renderDetailDrawer(exp, accountBests, filters) {
+  function renderDetailDrawer(exp, accountBests, filters, opts) {
     const details = exp.details || {}
     const zh = exp.zh_summary || null
+    const hasPrivateLb = Boolean(opts && opts.hasPrivateLb)
+    const teamCount = (opts && opts.teamCount) || null
     const flags = []
     if (exp.oof_exists) flags.push('<span class="rsi-flag-chip is-ok">OOF 就绪</span>')
     if (exp.pred_exists) flags.push('<span class="rsi-flag-chip is-ok">Pred 就绪</span>')
@@ -1047,7 +1416,7 @@
         ? `
           <div class="rsi-detail-block">
             <div class="rsi-detail-label">同赛题账号最优对比</div>
-            ${renderAccountBestsRow(`drawer-acct:${exp.id}`, accountBests, filters)}
+            ${renderAccountBestsRow(`drawer-acct:${exp.id}`, accountBests, filters, hasPrivateLb)}
           </div>
         `
         : ''
@@ -1055,15 +1424,21 @@
     const lineagePairs = []
     if (exp.run_id) lineagePairs.push(['Run ID', exp.run_id])
     if (exp.submission_ref) lineagePairs.push(['Submission Ref', `#${exp.submission_ref}`])
+
+    const pubRank = getExperimentPublicRank(exp)
+    const privRank = getExperimentPrivateRank(exp)
+    const teams = exp.total_teams || teamCount || null
+    const pubDisplay = formatScoreWithRank(exp.public_score, pubRank, teams)
+    const privDisplay = formatScoreWithRank(exp.private_score, privRank, teams)
+
+    if (pubDisplay) {
+      lineagePairs.push(['Public LB', pubDisplay])
+    }
+    if (privDisplay) {
+      lineagePairs.push(['Private LB', privDisplay])
+    }
     if (exp.open_sota_score !== null && exp.open_sota_score !== undefined) {
       lineagePairs.push(['OpenSOTA 基准', formatCompactScore(exp.open_sota_score)])
-    }
-    if (exp.private_score !== null && exp.private_score !== undefined) {
-      lineagePairs.push(['Private LB', formatCompactScore(exp.private_score)])
-    }
-    if (exp.rank !== null && exp.rank !== undefined) {
-      const rankText = exp.total_teams ? `#${exp.rank} / ${exp.total_teams}` : `#${exp.rank}`
-      lineagePairs.push(['榜单排名', rankText])
     }
     if (exp.metric) {
       lineagePairs.push([
@@ -1118,6 +1493,9 @@
   function renderExperimentRow(exp, isOpen, nowMs, dockerCtx, filters, opts) {
     const hideCompChip = Boolean(opts && opts.hideCompChip)
     const accountBests = (opts && opts.accountBests) || []
+    const isCompExpired = Boolean(opts && opts.isCompExpired)
+    const hasPrivateLb = Boolean(opts && opts.hasPrivateLb)
+    const teamCount = (opts && opts.teamCount) || null
     const verdict = getVerdictMeta(exp.sota_verdict)
     const statusMeta = getRowStatusMeta(
       exp,
@@ -1142,28 +1520,42 @@
     const displayHeadline = (zh && zh.headline) || exp.title || exp.run_id || exp.id
     const snippet = (zh && (zh.takeaway || zh.method)) || exp.method_summary || ''
 
-    const hasPrivate = exp.private_score !== null && exp.private_score !== undefined
-    const hasPublic = exp.public_score !== null && exp.public_score !== undefined
-    let lbValue = '—'
-    let lbCls = ' is-muted'
-    if (hasPrivate) {
-      lbValue = formatCompactScore(exp.private_score)
-      lbCls = ''
-    } else if (hasPublic) {
-      lbValue = formatCompactScore(exp.public_score)
-      lbCls = ''
-    } else if (isPendingExperiment(exp)) {
-      lbValue = '计分'
-      lbCls = ' is-pending'
-    }
-
+    const hasPrivate = typeof exp.private_score === 'number' && Number.isFinite(exp.private_score)
+    const hasPublic = typeof exp.public_score === 'number' && Number.isFinite(exp.public_score)
     const cvValue = formatCompactScore(exp.cv_score)
-    const deltaDisplay =
+    const rawDeltaDisplay =
       exp.delta_open_sota !== null && exp.delta_open_sota !== undefined
         ? formatSignedDelta(exp.delta_open_sota)
         : '—'
 
-    const scoreTip = `CV ${cvValue} | LB ${lbValue} | Δ OS ${deltaDisplay} (${verdict.label})`
+    let lbCellHtml = ''
+    let deltaDisplay = rawDeltaDisplay
+    let deltaToneClass = verdict.toneClass
+    let scoreTip = ''
+
+    if (hasPublic && hasPrivate) {
+      const pubText = formatCompactScore(exp.public_score)
+      const privText = formatCompactScore(exp.private_score)
+      lbCellHtml = `<span class="rsi-m-lb has-priv-sub"><span class="rsi-m-pub">${escapeHtml(pubText)}</span><span class="rsi-m-priv">Priv ${escapeHtml(privText)}</span></span>`
+      scoreTip = `CV ${cvValue} | Pub ${pubText} | Priv ${privText} | Δ Pub ${deltaDisplay} (${verdict.label})`
+    } else if (hasPublic) {
+      const pubText = formatCompactScore(exp.public_score)
+      lbCellHtml = `<span class="rsi-m-lb">${escapeHtml(pubText)}</span>`
+      scoreTip = `CV ${cvValue} | Pub ${pubText} | Δ OS ${deltaDisplay} (${verdict.label})`
+    } else if (hasPrivate) {
+      const privText = formatCompactScore(exp.private_score)
+      lbCellHtml = `<span class="rsi-m-lb is-priv-only"><span class="rsi-lb-prefix">Priv</span>${escapeHtml(privText)}</span>`
+      // Never attach Public Δ OS to a Private-only row
+      deltaDisplay = '—'
+      deltaToneClass = ''
+      scoreTip = `CV ${cvValue} | Priv ${privText} | Pub —`
+    } else if (isPendingExperiment(exp)) {
+      lbCellHtml = '<span class="rsi-m-lb is-pending">计分</span>'
+      scoreTip = `CV ${cvValue} | Pub 计分 | Δ OS ${deltaDisplay} (${verdict.label})`
+    } else {
+      lbCellHtml = '<span class="rsi-m-lb is-muted">—</span>'
+      scoreTip = `CV ${cvValue} | Pub — | Δ OS ${deltaDisplay} (${verdict.label})`
+    }
 
     return `
       <article class="rsi-exp-item${isOpen ? ' is-open' : ''}" data-morph-key="exp:${escapeHtml(exp.id)}">
@@ -1179,15 +1571,15 @@
             <span class="rsi-exp-scores mono" title="${escapeHtml(scoreTip)}">
               <span class="rsi-m-cv">${escapeHtml(cvValue)}</span>
               <span class="rsi-m-sep">|</span>
-              <span class="rsi-m-lb${lbCls}">${escapeHtml(lbValue)}</span>
+              ${lbCellHtml}
               <span class="rsi-m-sep">|</span>
-              <span class="rsi-m-delta ${verdict.toneClass}">${escapeHtml(deltaDisplay)}</span>
+              <span class="rsi-m-delta${deltaToneClass ? ` ${deltaToneClass}` : ''}">${escapeHtml(deltaDisplay)}</span>
             </span>
           </div>
           <div class="rsi-exp-line2">
             ${
               !hideCompChip
-                ? `<span class="rsi-exp-comp" title="${escapeHtml(exp.competition_title || exp.competition)}">${escapeHtml(shortCompetitionName(exp))}</span>`
+                ? `<span class="rsi-exp-comp" title="${escapeHtml(exp.competition_title || exp.competition)}">${escapeHtml(shortCompetitionName(exp))}</span>${isCompExpired ? '<span class="rsi-exp-expired-tag">已结</span>' : ''}`
                 : ''
             }
             ${acctHtml}
@@ -1196,7 +1588,7 @@
             ${snippet ? `<span class="rsi-exp-snip" title="${escapeHtml(snippet)}">${escapeHtml(snippet)}</span>` : ''}
           </div>
         </button>
-        ${isOpen ? renderDetailDrawer(exp, accountBests, filters) : ''}
+        ${isOpen ? renderDetailDrawer(exp, accountBests, filters, { hasPrivateLb, teamCount }) : ''}
       </article>
     `
   }
@@ -1242,16 +1634,18 @@
     `
   }
 
-  function renderColHead(leftLabel, key) {
+  function renderColHead(leftLabel, key, hasPrivateLb) {
+    const midCol = hasPrivateLb ? 'Pub/Priv' : 'Pub'
+    const rightCol = hasPrivateLb ? 'Δ Pub' : 'Δ OS'
     return `
       <div class="rsi-col-head" data-morph-key="${escapeHtml(key)}">
         <span>${escapeHtml(leftLabel)}</span>
         <span class="rsi-col-metrics mono">
           <span>CV</span>
           <span class="rsi-col-sep">|</span>
-          <span>LB</span>
+          <span>${midCol}</span>
           <span class="rsi-col-sep">|</span>
-          <span>Δ OS</span>
+          <span>${rightCol}</span>
         </span>
       </div>
     `
@@ -1268,21 +1662,52 @@
     const activeDockerContainer = uiState.activeDockerContainer || null
 
     const hasOwnBest = group.bestOwnScore !== null && group.bestOwnScore !== undefined
+    const hasPrivBest = group.bestOwnPrivateScore !== null && group.bestOwnPrivateScore !== undefined
     const hasOpenSota = comp.open_sota_score !== null && comp.open_sota_score !== undefined
+    const deadlineRem = !group.isExpired ? formatDeadlineRemaining(comp, nowMs) : null
 
     let rightMetricsHtml = ''
-    if (hasOwnBest && hasOpenSota) {
+    if (group.hasPrivateLb && hasPrivBest) {
+      const privText = formatCompactScore(group.bestOwnPrivateScore)
+      const privRankStr =
+        group.bestOwnPrivateRank !== null && group.bestOwnPrivateRank !== undefined
+          ? ` (#${group.bestOwnPrivateRank}${comp.team_count ? `/${comp.team_count}` : ''})`
+          : ''
+      const tipParts = [`最终 Priv ${privText}${privRankStr}`]
+      let pubSubHtml = ''
+      if (hasOwnBest) {
+        const pubText = formatCompactScore(group.bestOwnScore)
+        const pubRankStr =
+          group.bestOwnPublicRank !== null && group.bestOwnPublicRank !== undefined
+            ? ` (#${group.bestOwnPublicRank})`
+            : ''
+        tipParts.push(`Pub ${pubText}${pubRankStr}`)
+        pubSubHtml = `<span class="rsi-comp-pub-sub mono" title="${escapeHtml(tipParts.join(' · '))}">Pub ${escapeHtml(pubText)}</span>`
+      }
+      if (hasOpenSota) {
+        tipParts.push(`OpenSOTA(Pub) ${formatCompactScore(comp.open_sota_score)}`)
+      }
+      const scoreTip = tipParts.join(' · ')
+      rightMetricsHtml = `
+        <span class="rsi-comp-lb mono" title="${escapeHtml(scoreTip)}"><span class="rsi-lb-prefix">Priv</span>${escapeHtml(privText)}</span>
+        ${pubSubHtml}
+      `
+    } else if (hasOwnBest && hasOpenSota) {
       const ownText = formatCompactScore(group.bestOwnScore)
       const osText = formatCompactScore(comp.open_sota_score)
       const deltaText = formatSignedDelta(group.deltaOpenSota)
-      const scoreTip = `我方最优 ${ownText} vs OpenSOTA ${osText} (Δ ${deltaText} · ${verdict.label})`
+      const pubRankStr =
+        group.bestOwnPublicRank !== null && group.bestOwnPublicRank !== undefined
+          ? ` (#${group.bestOwnPublicRank})`
+          : ''
+      const scoreTip = `我方最优 Pub ${ownText}${pubRankStr} vs OpenSOTA ${osText} (Δ ${deltaText} · ${verdict.label})`
       rightMetricsHtml = `
-        <span class="rsi-comp-lb mono" title="${escapeHtml(scoreTip)}">${escapeHtml(ownText)}</span>
+        <span class="rsi-comp-lb mono" title="${escapeHtml(scoreTip)}"><span class="rsi-lb-prefix">Pub</span>${escapeHtml(ownText)}</span>
         <span class="rsi-comp-delta mono ${verdict.toneClass}" title="${escapeHtml(scoreTip)}">${escapeHtml(deltaText)}</span>
       `
     } else if (hasOwnBest) {
       const ownText = formatCompactScore(group.bestOwnScore)
-      rightMetricsHtml = `<span class="rsi-comp-lb mono" title="我方最优 ${escapeHtml(ownText)}">${escapeHtml(ownText)}</span>`
+      rightMetricsHtml = `<span class="rsi-comp-lb mono" title="我方最优 Pub ${escapeHtml(ownText)}"><span class="rsi-lb-prefix">Pub</span>${escapeHtml(ownText)}</span>`
     } else if (hasOpenSota) {
       const osText = formatCompactScore(comp.open_sota_score)
       rightMetricsHtml = `<span class="rsi-comp-delta mono" title="OpenSOTA ${escapeHtml(osText)}">OS ${escapeHtml(osText)}</span>`
@@ -1300,6 +1725,9 @@
       (comp.zh_summary && typeof comp.zh_summary.overview === 'string' && comp.zh_summary.overview.trim()) ||
       [
         comp.metric ? `${comp.metric} (${comp.direction === 'minimize' ? '↓' : '↑'})` : '',
+        group.hasPrivateLb && group.bestOwnPrivateRank !== null && group.bestOwnPrivateRank !== undefined
+          ? `Priv #${group.bestOwnPrivateRank}${comp.team_count ? `/${comp.team_count}` : ''}`
+          : '',
         hasOpenSota ? `OS ${formatCompactScore(comp.open_sota_score)}` : '',
         `${shownSubmittedCount} 已提`
       ]
@@ -1311,12 +1739,23 @@
       const dirArrow = comp.direction === 'minimize' ? '↓越小越优' : '↑越大越优'
       const metaParts = []
       if (comp.metric) metaParts.push(`${comp.metric} (${dirArrow})`)
+      if (group.hasPrivateLb && group.bestOwnPrivateRank !== null && group.bestOwnPrivateRank !== undefined) {
+        metaParts.push(`Priv #${group.bestOwnPrivateRank}${comp.team_count ? `/${comp.team_count}` : ''}`)
+      }
+      if (group.bestOwnPublicRank !== null && group.bestOwnPublicRank !== undefined) {
+        metaParts.push(`Pub #${group.bestOwnPublicRank}`)
+      }
       if (hasOpenSota) metaParts.push(`OS ${formatCompactScore(comp.open_sota_score)}`)
       metaParts.push(`${shownSubmittedCount} 已提`)
       if (Number(comp.pending_count || 0) > 0) metaParts.push(`${comp.pending_count} 计分中`)
 
       const zhBoxHtml = renderCompetitionZhBox(slug, comp.zh_summary)
-      const acctBestsHtml = renderAccountBestsRow(`comp-acct:${slug}`, group.accountBests, filters)
+      const acctBestsHtml = renderAccountBestsRow(
+        `comp-acct:${slug}`,
+        group.accountBests,
+        filters,
+        group.hasPrivateLb
+      )
       const compDockerHtml =
         group.dockerContainers.length > 0
           ? `
@@ -1340,13 +1779,16 @@
         visibleExps.length > 0
           ? `
             <div class="rsi-exp-section" data-morph-key="comp-exp-sec:${escapeHtml(slug)}">
-              ${renderColHead(`实验 (${group.experiments.length})`, `comp-colhead:${slug}`)}
+              ${renderColHead(`实验 (${group.experiments.length})`, `comp-colhead:${slug}`, group.hasPrivateLb)}
               <div class="rsi-exp-list" data-morph-key="comp-exps:${escapeHtml(slug)}">
                 ${visibleExps
                   .map((exp) =>
                     renderExperimentRow(exp, Boolean(openDetails[exp.id]), nowMs, dockerCtx, filters, {
                       hideCompChip: true,
-                      accountBests: group.accountBests
+                      accountBests: group.accountBests,
+                      hasPrivateLb: group.hasPrivateLb,
+                      isCompExpired: group.isExpired,
+                      teamCount: comp.team_count || null
                     })
                   )
                   .join('')}
@@ -1386,7 +1828,7 @@
     }
 
     return `
-      <section class="rsi-comp-group${isExpanded ? ' is-expanded' : ''}${hasLive ? ' is-live' : ''}" data-morph-key="comp-group:${escapeHtml(slug)}">
+      <section class="rsi-comp-group${isExpanded ? ' is-expanded' : ''}${hasLive ? ' is-live' : ''}${group.isExpired ? ' is-expired' : ''}" data-morph-key="comp-group:${escapeHtml(slug)}">
         <button
           type="button"
           class="rsi-comp-header"
@@ -1403,9 +1845,15 @@
                 </svg>
               </span>
               <span class="rsi-comp-name">${escapeHtml(comp.title || slug)}</span>
+              ${group.isExpired ? '<span class="rsi-comp-expired-tag">已结</span>' : ''}
             </div>
             <div class="rsi-comp-right">
               ${rightMetricsHtml}
+              ${
+                deadlineRem
+                  ? `<span class="rsi-comp-deadline mono" title="截止 ${escapeHtml(comp.deadline || '')}">${escapeHtml(deadlineRem)}</span>`
+                  : ''
+              }
               ${
                 hasLive
                   ? `<span class="rsi-comp-docker-tag mono"><span class="rsi-sq is-ok is-pulse" aria-hidden="true"></span>${group.runningDockerCount}容器</span>`
@@ -1425,14 +1873,8 @@
 
   function renderBoardHtml(snap, uiState, nowMs) {
     const now = typeof nowMs === 'number' ? nowMs : Date.now()
-    const viewMode = normalizeViewMode(uiState.viewMode)
-    const filters = {
-      competition: uiState.competition || 'all',
-      account: uiState.account || 'all',
-      status: VALID_STATUS.has(uiState.status) ? uiState.status : 'all',
-      search: String(uiState.search || ''),
-      viewMode
-    }
+    const filters = normalizeFilterState(uiState)
+    const viewMode = filters.viewMode
     const filtersOpen = Boolean(uiState.filtersOpen)
     const openDetails = uiState.openDetails || {}
     const openCompetitions = uiState.openCompetitions || {}
@@ -1473,7 +1915,7 @@
             title="展开或收起筛选条件"
           >
             <span>筛选</span>
-            ${filteredActive && !filtersOpen ? `<span class="rsi-filter-dot" aria-hidden="true"></span>` : ''}
+            ${filteredActive && !filtersOpen ? '<span class="rsi-filter-dot" aria-hidden="true"></span>' : ''}
           </button>
           <button
             type="button"
@@ -1527,12 +1969,19 @@
         : ''
 
     const competitions = Array.isArray(snap.competitions) ? snap.competitions : []
+    const experiments = Array.isArray(snap.experiments) ? snap.experiments : []
+    const summaryTotal = Math.max(
+      experiments.length,
+      Number((snap.summary && snap.summary.total) || experiments.length)
+    )
+    const isWindowPartial = summaryTotal > experiments.length
+
     const dockerCtx = {
       liveDockerAvailable: Boolean(snap.liveDockerAvailable),
       liveDockerContainers: Array.isArray(snap.liveDockerContainers) ? snap.liveDockerContainers : []
     }
-    const filtered = filterExperiments(snap.experiments, filters, dockerCtx, competitions)
-    const activeRunningDocker = countActiveRunningDocker(snap, filters)
+    const filtered = filterExperiments(experiments, filters, dockerCtx, competitions, now)
+    const activeRunningDocker = countActiveRunningDocker(snap, filters, now)
     const kpi = computeKpiCounts(filtered, snap.summary, filters, activeRunningDocker)
     const totalRunningDocker = dockerCtx.liveDockerAvailable
       ? Number(
@@ -1542,24 +1991,52 @@
         )
       : 0
 
-    // Precompute competition account bests map so timeline detail drawers also have account_bests
-    const allGroupsForLookup = buildCompetitionGroups(snap, filtered, filters)
+    // Precompute competition lookups & account bests map
+    const allGroupsForLookup = buildCompetitionGroups(snap, filtered, filters, now)
     const acctBestsByComp = new Map()
+    const hasPrivateByComp = new Map()
     for (let i = 0; i < allGroupsForLookup.length; i += 1) {
       acctBestsByComp.set(allGroupsForLookup[i].slug, allGroupsForLookup[i].accountBests)
+      hasPrivateByComp.set(allGroupsForLookup[i].slug, allGroupsForLookup[i].hasPrivateLb)
+    }
+    const compBySlug = new Map()
+    for (let i = 0; i < competitions.length; i += 1) {
+      if (competitions[i] && competitions[i].slug) {
+        compBySlug.set(competitions[i].slug, competitions[i])
+      }
     }
 
     // Hidden Collapsible Filter Drawer (shown only when filtersOpen === true)
     let filterDrawerHtml = ''
     if (filtersOpen) {
       const allCompSuffix = totalRunningDocker > 0 ? ` · ${totalRunningDocker}容器` : ''
-      const compOptionsHtml = [
-        `<option value="all"${filters.competition === 'all' ? ' selected' : ''}>全部赛题 (${competitions.length} 场 · ${snap.summary ? snap.summary.total : snap.experiments.length} 条${allCompSuffix})</option>`,
-        ...competitions.map((comp) => {
-          const selected = filters.competition === comp.slug ? ' selected' : ''
-          return `<option value="${escapeHtml(comp.slug)}"${selected}>${escapeHtml(formatCompetitionOptionLabel(comp))}</option>`
-        })
-      ].join('')
+      const activeComps = []
+      const expiredComps = []
+      for (let i = 0; i < competitions.length; i += 1) {
+        const comp = competitions[i]
+        if (isCompetitionExpired(comp, now)) expiredComps.push(comp)
+        else activeComps.push(comp)
+      }
+
+      const renderCompOpt = (comp, expired) => {
+        const selected = filters.competition === comp.slug ? ' selected' : ''
+        return `<option value="${escapeHtml(comp.slug)}"${selected}>${escapeHtml(formatCompetitionOptionLabel(comp, now, expired))}</option>`
+      }
+
+      const compOptionsParts = [
+        `<option value="all"${filters.competition === 'all' ? ' selected' : ''}>全部赛题 (${competitions.length} 场 · ${summaryTotal} 条${allCompSuffix})</option>`
+      ]
+      if (activeComps.length > 0) {
+        compOptionsParts.push(
+          `<optgroup label="进行中 (${activeComps.length})">${activeComps.map((c) => renderCompOpt(c, false)).join('')}</optgroup>`
+        )
+      }
+      if (expiredComps.length > 0) {
+        compOptionsParts.push(
+          `<optgroup label="已结束 (${expiredComps.length})">${expiredComps.map((c) => renderCompOpt(c, true)).join('')}</optgroup>`
+        )
+      }
+      const compOptionsHtml = compOptionsParts.join('')
 
       const accounts = Array.isArray(snap.accounts) ? snap.accounts : []
       const accountPillsHtml = [
@@ -1587,10 +2064,23 @@
         return `<button type="button" class="rsi-pill${active}" data-action="set-status" data-status="${s.value}" data-morph-key="st:${s.value}">${content}</button>`
       }).join('')
 
-      const matchSummary =
+      const sourcePillsHtml = SOURCE_FILTERS.map((s) => {
+        const active = filters.source === s.value ? ' is-active' : ''
+        return `<button type="button" class="rsi-pill${active}" data-action="set-source" data-source="${s.value}" data-morph-key="src:${s.value}">${s.label}</button>`
+      }).join('')
+
+      const lifecyclePillsHtml = LIFECYCLE_FILTERS.map((l) => {
+        const active = filters.lifecycle === l.value ? ' is-active' : ''
+        return `<button type="button" class="rsi-pill${active}" data-action="set-lifecycle" data-lifecycle="${l.value}" data-morph-key="lc:${l.value}">${l.label}</button>`
+      }).join('')
+
+      const baseSummary =
         viewMode === 'grouped'
-          ? `命中 ${allGroupsForLookup.length} 赛题 · ${filtered.length}/${snap.experiments.length} 条`
-          : `命中 ${filtered.length} / ${snap.experiments.length} 条`
+          ? `命中 ${allGroupsForLookup.length} 赛题 · ${filtered.length}/${experiments.length} 条`
+          : `命中 ${filtered.length} / ${experiments.length} 条`
+      const matchSummary = isWindowPartial
+        ? `${baseSummary} · 展示近 ${experiments.length} / 共 ${summaryTotal} 条`
+        : baseSummary
 
       filterDrawerHtml = `
         <section class="rsi-filter-drawer" data-morph-key="filter-drawer">
@@ -1622,6 +2112,14 @@
             <div class="rsi-filter-label">状态</div>
             <div class="rsi-pill-row" data-morph-key="status-pills">${statusPillsHtml}</div>
           </div>
+          <div class="rsi-filter-group">
+            <div class="rsi-filter-label">来源</div>
+            <div class="rsi-pill-row" data-morph-key="source-pills">${sourcePillsHtml}</div>
+          </div>
+          <div class="rsi-filter-group">
+            <div class="rsi-filter-label">赛题阶段</div>
+            <div class="rsi-pill-row" data-morph-key="lifecycle-pills">${lifecyclePillsHtml}</div>
+          </div>
           <div class="rsi-filter-foot mono">
             <span>${escapeHtml(matchSummary)}</span>
             ${filteredActive ? '<button type="button" class="rsi-link-btn" data-action="reset-filters">重置筛选</button>' : ''}
@@ -1647,9 +2145,9 @@
         </button>
         <button
           type="button"
-          class="rsi-kpi-cell${filters.status === 'beat' ? ' is-active' : ''}"
+          class="rsi-kpi-cell${filters.status === 'beat_sota' ? ' is-active' : ''}"
           data-action="set-status"
-          data-status="beat"
+          data-status="beat_sota"
           title="点击切换仅看超 OpenSOTA 实验"
         >
           <span class="rsi-kpi-lbl">超 SOTA</span>
@@ -1717,58 +2215,132 @@
       </div>
     `
 
+    const windowNoteHtml = isWindowPartial
+      ? `<div class="rsi-window-note mono" data-morph-key="window-note">展示近 ${experiments.length} / 共 ${summaryTotal} 条</div>`
+      : ''
+
+    const emptyHintText = getEmptyWindowHint(snap, filters)
+
     let contentHtml = ''
     let moreHtml = ''
 
     if (viewMode === 'grouped') {
       const groups = allGroupsForLookup
-      contentHtml =
-        groups.length > 0
-          ? `
-            <main class="rsi-comp-groups" data-morph-key="comp-groups">
-              ${groups
-                .map((group, idx) => {
-                  const expanded = isCompetitionExpanded(
-                    group.slug,
-                    idx,
-                    groups.length,
-                    openCompetitions,
-                    filters
-                  )
-                  return renderCompetitionGroup(group, expanded, uiState, filters, now, dockerCtx)
-                })
-                .join('')}
-            </main>
-          `
-          : `
-            <div class="rsi-empty" data-morph-key="empty-state">
-              <div>当前筛选条件下暂无匹配实验</div>
-              ${filteredActive ? '<button type="button" class="rsi-icon-btn is-primary" data-action="reset-filters">清空筛选条件</button>' : ''}
-            </div>
-          `
+      if (groups.length > 0) {
+        const partitioned = partitionCompetitionGroups(groups)
+        const activeGroups = partitioned.active
+        const expiredGroups = partitioned.expired
+        const expiredExpanded = shouldExpandExpiredSection(
+          expiredGroups,
+          filters,
+          uiState.expiredSectionOpen
+        )
+
+        const activeGroupsHtml = activeGroups
+          .map((group, idx) => {
+            const expanded = isCompetitionExpanded(
+              group.slug,
+              idx,
+              groups.length,
+              openCompetitions,
+              filters
+            )
+            return renderCompetitionGroup(group, expanded, uiState, filters, now, dockerCtx)
+          })
+          .join('')
+
+        const expiredSectionHtml =
+          expiredGroups.length > 0
+            ? `
+              <div class="rsi-expired-section" data-morph-key="expired-section">
+                <button
+                  type="button"
+                  class="rsi-expired-toggle${expiredExpanded ? ' is-open' : ''}"
+                  data-action="toggle-expired-section"
+                  aria-expanded="${expiredExpanded ? 'true' : 'false'}"
+                >
+                  <span>已结束赛题 (${expiredGroups.length}) ${expiredExpanded ? '▾' : '▸'}</span>
+                </button>
+                ${
+                  expiredExpanded
+                    ? `
+                      <div class="rsi-expired-list" data-morph-key="expired-list">
+                        ${expiredGroups
+                          .map((group, idx) => {
+                            const globalIdx = activeGroups.length + idx
+                            const expanded = isCompetitionExpanded(
+                              group.slug,
+                              globalIdx,
+                              groups.length,
+                              openCompetitions,
+                              filters
+                            )
+                            return renderCompetitionGroup(
+                              group,
+                              expanded,
+                              uiState,
+                              filters,
+                              now,
+                              dockerCtx
+                            )
+                          })
+                          .join('')}
+                      </div>
+                    `
+                    : ''
+                }
+              </div>
+            `
+            : ''
+
+        contentHtml = `
+          <main class="rsi-comp-groups" data-morph-key="comp-groups">
+            ${activeGroupsHtml}
+            ${expiredSectionHtml}
+          </main>
+        `
+      } else {
+        contentHtml = `
+          <div class="rsi-empty" data-morph-key="empty-state">
+            <div>${escapeHtml(emptyHintText)}</div>
+            ${filteredActive ? '<button type="button" class="rsi-icon-btn is-primary" data-action="reset-filters">清空筛选条件</button>' : ''}
+          </div>
+        `
+      }
     } else {
       const slice = filtered.slice(0, visibleLimit)
       const remaining = Math.max(0, filtered.length - slice.length)
+      const anyPrivate = slice.some(
+        (exp) => typeof exp.private_score === 'number' && Number.isFinite(exp.private_score)
+      )
       contentHtml =
         slice.length > 0
           ? `
             <main class="rsi-exp-section" data-morph-key="exp-list-sec">
-              ${renderColHead(`实验 (${filtered.length})`, 'timeline-colhead')}
+              ${renderColHead(`实验 (${filtered.length})`, 'timeline-colhead', anyPrivate)}
               <div class="rsi-exp-list" data-morph-key="exp-list">
                 ${slice
-                  .map((exp) =>
-                    renderExperimentRow(exp, Boolean(openDetails[exp.id]), now, dockerCtx, filters, {
+                  .map((exp) => {
+                    const compObj = compBySlug.get(exp.competition) || null
+                    const isCompExpired = isCompetitionExpired(compObj, now)
+                    const compHasPriv =
+                      hasPrivateByComp.get(exp.competition) ||
+                      (typeof exp.private_score === 'number' && Number.isFinite(exp.private_score))
+                    return renderExperimentRow(exp, Boolean(openDetails[exp.id]), now, dockerCtx, filters, {
                       hideCompChip: false,
-                      accountBests: acctBestsByComp.get(exp.competition) || []
+                      accountBests: acctBestsByComp.get(exp.competition) || [],
+                      hasPrivateLb: Boolean(compHasPriv),
+                      isCompExpired,
+                      teamCount: (compObj && compObj.team_count) || null
                     })
-                  )
+                  })
                   .join('')}
               </div>
             </main>
           `
           : `
             <div class="rsi-empty" data-morph-key="empty-state">
-              <div>当前筛选条件下暂无匹配实验</div>
+              <div>${escapeHtml(emptyHintText)}</div>
               ${filteredActive ? '<button type="button" class="rsi-icon-btn is-primary" data-action="reset-filters">清空筛选条件</button>' : ''}
             </div>
           `
@@ -1788,8 +2360,8 @@
       bytes: 0,
       maxBytes: 196 * 1024,
       truncated: false,
-      returnedCount: snap.experiments.length,
-      totalCount: snap.experiments.length
+      returnedCount: experiments.length,
+      totalCount: experiments.length
     }
     const kibText = `${(Number(budgetInfo.bytes || 0) / 1024).toFixed(1)} KiB`
     const src = snap.sources || {}
@@ -1807,7 +2379,7 @@
       </footer>
     `
 
-    return `${headerHtml}${bannerHtml}${filterDrawerHtml}${kpiHtml}${dockerDrawerHtml}${viewBarHtml}${contentHtml}${moreHtml}${footerHtml}`
+    return `${headerHtml}${bannerHtml}${filterDrawerHtml}${kpiHtml}${dockerDrawerHtml}${viewBarHtml}${windowNoteHtml}${contentHtml}${moreHtml}${footerHtml}`
   }
 
   // ===== Keyed DOM Morphing (focus-safe & scroll-safe) =====
@@ -1944,9 +2516,12 @@
       competition: initialPrefs.competition,
       account: initialPrefs.account,
       status: initialPrefs.status,
+      source: initialPrefs.source,
+      lifecycle: initialPrefs.lifecycle,
       search: '',
       viewMode: initialPrefs.viewMode,
       filtersOpen: false,
+      expiredSectionOpen: false,
       visibleLimit: PAGE_STEP,
       openDetails: Object.create(null),
       openCompetitions: Object.create(null),
@@ -1965,6 +2540,8 @@
         competition: state.competition,
         account: state.account,
         status: state.status,
+        source: state.source,
+        lifecycle: state.lifecycle,
         viewMode: state.viewMode
       })
     }
@@ -2108,6 +2685,12 @@
         render()
         return
       }
+      if (action === 'toggle-expired-section') {
+        const currentlyExpanded = target.getAttribute('aria-expanded') === 'true'
+        state.expiredSectionOpen = !currentlyExpanded
+        render()
+        return
+      }
       if (action === 'set-view-mode') {
         const nextMode = normalizeViewMode(target.getAttribute('data-view-mode'))
         if (state.viewMode !== nextMode) {
@@ -2157,6 +2740,33 @@
         }
         return
       }
+      if (action === 'set-source') {
+        const nextSource = target.getAttribute('data-source') || 'all'
+        if (VALID_SOURCE.has(nextSource)) {
+          state.source = state.source === nextSource && nextSource !== 'all' ? 'all' : nextSource
+          state.activeDockerContainer = null
+          state.openCompetitions = Object.create(null)
+          state.visibleLimit = PAGE_STEP
+          persistPrefs()
+          render()
+          syncFiltersToWorker(true)
+        }
+        return
+      }
+      if (action === 'set-lifecycle') {
+        const nextLifecycle = target.getAttribute('data-lifecycle') || 'all'
+        if (VALID_LIFECYCLE.has(nextLifecycle)) {
+          state.lifecycle =
+            state.lifecycle === nextLifecycle && nextLifecycle !== 'all' ? 'all' : nextLifecycle
+          state.activeDockerContainer = null
+          state.openCompetitions = Object.create(null)
+          state.visibleLimit = PAGE_STEP
+          persistPrefs()
+          render()
+          syncFiltersToWorker(true)
+        }
+        return
+      }
       if (action === 'toggle-docker-strip') {
         const currentCollapsed =
           typeof state.dockerCollapsed === 'boolean' ? state.dockerCollapsed : true
@@ -2185,6 +2795,8 @@
           state.search = targetSearch
           state.account = 'all'
           state.status = 'all'
+          state.source = 'all'
+          state.lifecycle = 'all'
           state.activeDockerContainer = dockerName || null
         }
         state.openCompetitions = Object.create(null)
@@ -2217,6 +2829,8 @@
         state.competition = 'all'
         state.account = 'all'
         state.status = 'all'
+        state.source = 'all'
+        state.lifecycle = 'all'
         state.search = ''
         state.activeDockerContainer = null
         state.openCompetitions = Object.create(null)
@@ -2249,7 +2863,17 @@
       const el = ev.target
       if (!el || !el.getAttribute) return
       if (el.getAttribute('data-filter') === 'competition') {
-        state.competition = el.value || 'all'
+        const nextComp = el.value || 'all'
+        state.competition = nextComp
+        if (nextComp !== 'all' && state.lifecycle !== 'all' && state.snapshot && Array.isArray(state.snapshot.competitions)) {
+          const picked = state.snapshot.competitions.find((c) => c && c.slug === nextComp)
+          if (picked) {
+            const expired = isCompetitionExpired(picked, Date.now())
+            if ((state.lifecycle === 'active' && expired) || (state.lifecycle === 'expired' && !expired)) {
+              state.lifecycle = 'all'
+            }
+          }
+        }
         state.activeDockerContainer = null
         state.openCompetitions = Object.create(null)
         state.visibleLimit = PAGE_STEP
@@ -2315,17 +2939,14 @@
           timeoutMs: 4000
         })
         if (persisted && typeof persisted === 'object') {
-          state.competition =
-            typeof persisted.competition === 'string' && persisted.competition
-              ? persisted.competition
-              : 'all'
-          state.account =
-            typeof persisted.account === 'string' && persisted.account
-              ? persisted.account
-              : 'all'
-          state.status = VALID_STATUS.has(persisted.status) ? persisted.status : 'all'
-          state.search = typeof persisted.search === 'string' ? persisted.search : ''
-          state.viewMode = normalizeViewMode(persisted.viewMode)
+          const normalized = normalizeFilterState(persisted)
+          state.competition = normalized.competition
+          state.account = normalized.account
+          state.status = normalized.status
+          state.source = normalized.source
+          state.lifecycle = normalized.lifecycle
+          state.search = normalized.search
+          state.viewMode = normalized.viewMode
           state.hasSyncedInitialFilters = true
           state.lastSyncedFilterJson = JSON.stringify(buildFilterSyncPayload(state))
           persistPrefs()
@@ -2363,6 +2984,7 @@
       escapeHtml,
       safeHttpUrl,
       normalizeViewMode,
+      normalizeFilterState,
       loadPrefs,
       savePrefs,
       loadCachedSnapshot,
@@ -2370,6 +2992,11 @@
       formatCompactScore,
       formatSignedDelta,
       getVerdictMeta,
+      isCompetitionExpired,
+      formatDeadlineRemaining,
+      hasCompetitionPrivateLb,
+      getExperimentPublicRank,
+      getExperimentPrivateRank,
       isLiveRunningExperiment,
       countActiveRunningDocker,
       filterExperiments,
@@ -2377,7 +3004,10 @@
       computeCompetitionAccountBests,
       resolveCompetitionAccountBests,
       buildCompetitionGroups,
+      partitionCompetitionGroups,
+      shouldExpandExpiredSection,
       isCompetitionExpanded,
+      getEmptyWindowHint,
       buildFilterSyncPayload,
       renderBoardHtml
     }

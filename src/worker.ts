@@ -289,7 +289,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, deps: WorkerDeps = {}): ()
     snapshot: RsiBoardSnapshot | null,
     settings: PluginSettings
   ): Promise<StatusBarSummary> {
-    const rawSummary = buildStatusBarSummary(snapshot, settings.statusBarMode, activeFilters)
+    const rawSummary = buildStatusBarSummary(snapshot, settings.statusBarMode, activeFilters, now())
     const summary: StatusBarSummary = {
       ...rawSummary,
       tooltip: truncateStatusBarTooltip(rawSummary.tooltip)

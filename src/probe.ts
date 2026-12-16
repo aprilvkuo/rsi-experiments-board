@@ -513,6 +513,11 @@ function asDirection(raw: unknown): MetricDirection {
     : 'maximize'
 }
 
+function asNullableBoolean(raw: unknown): boolean | null {
+  if (typeof raw === 'boolean') return raw
+  return null
+}
+
 export function normalizeCompetitionZhSummary(raw: unknown): CompetitionZhSummary | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
   const obj = raw as Record<string, unknown>
@@ -529,7 +534,8 @@ export function normalizeCompetitionZhSummary(raw: unknown): CompetitionZhSummar
 
 export function normalizeCompetitionAccountBests(
   raw: unknown,
-  direction: MetricDirection
+  direction: MetricDirection,
+  preferPrivate = false
 ): CompetitionAccountBest[] | undefined {
   if (!Array.isArray(raw) || raw.length === 0) return undefined
   const seen = new Set<string>()
@@ -543,7 +549,10 @@ export function normalizeCompetitionAccountBests(
     const role = asNullableString(obj.account_role) || 'test'
     const label = asNullableString(obj.account_label) || (role === 'main' ? '主号' : '测试号')
     const bestPub = asNullableNumber(obj.best_public_score)
+    const bestPriv = asNullableNumber(obj.best_private_score)
     const bestCv = asNullableNumber(obj.best_cv_score)
+    const pubRank = asNullableNumber(obj.public_rank)
+    const privRank = asNullableNumber(obj.private_rank)
     const entry: CompetitionAccountBest = {
       account,
       account_role: role,
@@ -552,10 +561,13 @@ export function normalizeCompetitionAccountBests(
       total_count: asNonNegInt(obj.total_count)
     }
     if (bestPub !== null) entry.best_public_score = bestPub
+    if (bestPriv !== null) entry.best_private_score = bestPriv
     if (bestCv !== null) entry.best_cv_score = bestCv
+    if (pubRank !== null) entry.public_rank = pubRank
+    if (privRank !== null) entry.private_rank = privRank
     items.push(entry)
   }
-  return items.length > 0 ? sortAccountBests(items, direction) : undefined
+  return items.length > 0 ? sortAccountBests(items, direction, preferPrivate) : undefined
 }
 
 export function normalizeExperimentZhSummary(raw: unknown): ExperimentZhSummary | undefined {
@@ -636,6 +648,9 @@ export function normalizeExperiment(raw: unknown, index: number): RsiExperiment 
     (accountRole === 'main' ? '主号' : account ? '测试号' : '本地')
 
   const zhSummary = normalizeExperimentZhSummary(obj.zh_summary)
+  const publicRank = asNullableNumber(obj.public_rank)
+  const privateRank = asNullableNumber(obj.private_rank)
+  const legacyRank = asNullableNumber(obj.rank)
 
   const exp: RsiExperiment = {
     id,
@@ -661,7 +676,7 @@ export function normalizeExperiment(raw: unknown, index: number): RsiExperiment 
     open_sota_score: asNullableNumber(obj.open_sota_score),
     delta_open_sota: asNullableNumber(obj.delta_open_sota),
     sota_verdict: normalizeSotaVerdict(obj.sota_verdict, status, hasSubmission),
-    rank: asNullableNumber(obj.rank),
+    rank: legacyRank ?? publicRank,
     total_teams: asNullableNumber(obj.total_teams),
     status,
     is_opensota_derived: Boolean(obj.is_opensota_derived),
@@ -673,6 +688,12 @@ export function normalizeExperiment(raw: unknown, index: number): RsiExperiment 
     details: normalizeExperimentDetails(obj.details)
   }
 
+  if (publicRank !== null) {
+    exp.public_rank = publicRank
+  }
+  if (privateRank !== null) {
+    exp.private_rank = privateRank
+  }
   if (zhSummary) {
     exp.zh_summary = zhSummary
   }
@@ -806,25 +827,57 @@ export function normalizeRsiPayload(rawPayload: unknown): {
               : runningDockerNames.length
             : 0
           const zhSummary = normalizeCompetitionZhSummary(c.zh_summary)
-          const parsedAccountBests = normalizeCompetitionAccountBests(c.account_bests, direction)
+          const deadline = asNullableString(c.deadline)
+          const competitionStatus = asNullableString(c.competition_status)
+          const isExpired = asNullableBoolean(c.is_expired)
+          const teamCount = asNullableNumber(c.team_count)
+          const awardsMedals = asNullableBoolean(c.awards_medals)
+          const hasPrivateLb = asNullableBoolean(c.has_private_lb)
+          const mainBestPrivateScore = asNullableNumber(c.main_best_private_score)
+          const mainBestPrivateRank = asNullableNumber(c.main_best_private_rank)
+          const mainBestPublicRank = asNullableNumber(c.main_best_public_rank)
+          const allOwnBestPrivateScore = asNullableNumber(c.all_own_best_private_score)
+          const allOwnBestPrivateAccount = asNullableString(c.all_own_best_private_account)
+          const allOwnBestPrivateRank = asNullableNumber(c.all_own_best_private_rank)
+          const preferPrivate =
+            hasPrivateLb === true ||
+            mainBestPrivateScore !== null ||
+            allOwnBestPrivateScore !== null
+
+          const parsedAccountBests = normalizeCompetitionAccountBests(
+            c.account_bests,
+            direction,
+            preferPrivate
+          )
           const computedAccountBests =
             parsedAccountBests ??
-            computeCompetitionAccountBests({ slug, direction }, experiments).map((entry) => {
-              const compact: CompetitionAccountBest = {
-                account: entry.account,
-                account_role: entry.account_role,
-                account_label: entry.account_label,
-                submitted_count: entry.submitted_count,
-                total_count: entry.total_count
+            computeCompetitionAccountBests({ slug, direction }, experiments, preferPrivate).map(
+              (entry) => {
+                const compact: CompetitionAccountBest = {
+                  account: entry.account,
+                  account_role: entry.account_role,
+                  account_label: entry.account_label,
+                  submitted_count: entry.submitted_count,
+                  total_count: entry.total_count
+                }
+                if (entry.best_public_score !== null && entry.best_public_score !== undefined) {
+                  compact.best_public_score = entry.best_public_score
+                }
+                if (entry.best_private_score !== null && entry.best_private_score !== undefined) {
+                  compact.best_private_score = entry.best_private_score
+                }
+                if (entry.best_cv_score !== null && entry.best_cv_score !== undefined) {
+                  compact.best_cv_score = entry.best_cv_score
+                }
+                if (entry.public_rank !== null && entry.public_rank !== undefined) {
+                  compact.public_rank = entry.public_rank
+                }
+                if (entry.private_rank !== null && entry.private_rank !== undefined) {
+                  compact.private_rank = entry.private_rank
+                }
+                return compact
               }
-              if (entry.best_public_score !== null && entry.best_public_score !== undefined) {
-                compact.best_public_score = entry.best_public_score
-              }
-              if (entry.best_cv_score !== null && entry.best_cv_score !== undefined) {
-                compact.best_cv_score = entry.best_cv_score
-              }
-              return compact
-            })
+            )
 
           const comp: RsiCompetition = {
             slug,
@@ -841,6 +894,20 @@ export function normalizeRsiPayload(rawPayload: unknown): {
             running_docker_count: compRunningDockerCount,
             running_docker_names: runningDockerNames
           }
+          if (deadline !== null) comp.deadline = deadline
+          if (competitionStatus !== null) comp.competition_status = competitionStatus
+          if (isExpired !== null) comp.is_expired = isExpired
+          if (teamCount !== null) comp.team_count = teamCount
+          if (awardsMedals !== null) comp.awards_medals = awardsMedals
+          if (hasPrivateLb !== null) comp.has_private_lb = hasPrivateLb
+          if (mainBestPrivateScore !== null) comp.main_best_private_score = mainBestPrivateScore
+          if (mainBestPrivateRank !== null) comp.main_best_private_rank = mainBestPrivateRank
+          if (mainBestPublicRank !== null) comp.main_best_public_rank = mainBestPublicRank
+          if (allOwnBestPrivateScore !== null) comp.all_own_best_private_score = allOwnBestPrivateScore
+          if (allOwnBestPrivateAccount !== null) {
+            comp.all_own_best_private_account = allOwnBestPrivateAccount
+          }
+          if (allOwnBestPrivateRank !== null) comp.all_own_best_private_rank = allOwnBestPrivateRank
           if (zhSummary) {
             comp.zh_summary = zhSummary
           }

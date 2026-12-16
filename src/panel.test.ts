@@ -3,7 +3,7 @@ import { createRequire } from 'node:module'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assert, describe, test } from 'orca/testing'
-import { SYNTHETIC_LIVE_SNAPSHOT, SYNTHETIC_SNAPSHOT, SYNTHETIC_ZH_SNAPSHOT } from './fixtures'
+import { SYNTHETIC_LIVE_SNAPSHOT, SYNTHETIC_SNAPSHOT, SYNTHETIC_V040_SNAPSHOT, SYNTHETIC_ZH_SNAPSHOT } from './fixtures'
 import {
   buildCompetitionGroups,
   DEFAULT_UI_FILTERS,
@@ -32,6 +32,7 @@ const panelApp = require(resolve(ROOT, 'panel/app.js')) as {
     snapshot: RsiBoardSnapshot,
     storage?: { setItem: (k: string, v: string) => void }
   ) => boolean
+  normalizeFilterState: (raw: unknown) => Record<string, unknown>
   buildFilterSyncPayload: (uiState: Record<string, unknown>) => Record<string, unknown>
   filterExperiments: typeof filterExperiments
   buildCompetitionGroups: typeof buildCompetitionGroups
@@ -92,9 +93,11 @@ describe('HTML panel CSP compliance, Matte Obsidian tokens, XSS safety, parity, 
       { ...DEFAULT_UI_FILTERS, competition: 'demo-tabular-2026' },
       { ...DEFAULT_UI_FILTERS, account: 'alice-main' },
       { ...DEFAULT_UI_FILTERS, status: 'running' as const },
-      { ...DEFAULT_UI_FILTERS, status: 'beat' as const },
+      { ...DEFAULT_UI_FILTERS, status: 'beat_sota' as const },
       { ...DEFAULT_UI_FILTERS, status: 'pending' as const },
-      { ...DEFAULT_UI_FILTERS, status: 'pure_rsi' as const },
+      { ...DEFAULT_UI_FILTERS, source: 'pure_rsi_container' as const },
+      { ...DEFAULT_UI_FILTERS, status: 'beat_sota' as const, source: 'pure_rsi_container' as const },
+      { ...DEFAULT_UI_FILTERS, lifecycle: 'expired' as const },
       { ...DEFAULT_UI_FILTERS, search: 'spectral gnn' }
     ]
     for (const f of filterCases) {
@@ -201,7 +204,16 @@ describe('HTML panel CSP compliance, Matte Obsidian tokens, XSS safety, parity, 
     assert.match(defaultHtml, /synthetic-brain-v2/)
     assert.match(defaultHtml, /同赛题账号最优对比/)
     assert.match(defaultHtml, /\+0\.011/)
-    assert.match(defaultHtml, /-0\.004/)
+    // demo-tabular-2026 has private_score 0.1378 -> collapsed header shows Priv + Pub (never Public Δ OS next to Priv)
+    assert.match(defaultHtml, /Priv<\/span>0\.1378/)
+    assert.match(defaultHtml, /Pub 0\.138/)
+    // Expanding demo-tabular-2026 shows sub:9000103 row with Public 0.138 aligned with Δ Pub -0.004
+    const expandedTabularHtml = panelApp.renderBoardHtml(
+      SYNTHETIC_SNAPSHOT,
+      { ...DEFAULT_UI_FILTERS, openCompetitions: { 'demo-tabular-2026': true } },
+      nowMs
+    )
+    assert.match(expandedTabularHtml, /-0\.004/)
     assert.equal(/\sstyle="/i.test(defaultHtml), false)
 
     // Expanded filter drawer surfaces dynamic account pills, competition select, status filters & search
@@ -427,14 +439,14 @@ describe('HTML panel CSP compliance, Matte Obsidian tokens, XSS safety, parity, 
     assert.match(groupedHtml, /4 项/)
     assert.match(groupedHtml, /谱图多模态融合已突破 OpenSOTA/)
     assert.match(groupedHtml, /下一步/)
-    // Column header CV | LB | Δ OS
+    // Column header CV | Pub | Δ OS (active competition without Private LB)
     assert.match(groupedHtml, /<span>CV<\/span>/)
-    assert.match(groupedHtml, /<span>LB<\/span>/)
+    assert.match(groupedHtml, /<span>Pub<\/span>/)
     assert.match(groupedHtml, /<span>Δ OS<\/span>/)
     // Multi-account bests capsules (both in comp body & detail drawer with distinct morph keys)
     assert.match(groupedHtml, /data-morph-key="comp-acct:demo-spectral-2026:alice-main"/)
     assert.match(groupedHtml, /data-morph-key="drawer-acct:sub:9000101:alice-main"/)
-    assert.match(groupedHtml, /LB 0\.542/)
+    assert.match(groupedHtml, /Pub 0\.542/)
     assert.match(groupedHtml, /CV 0\.741/)
     // Scoped Docker row shows non-truncated Brain & Worker models
     assert.match(groupedHtml, /Brain: synthetic-brain-pro-longname/)
@@ -492,7 +504,7 @@ describe('HTML panel CSP compliance, Matte Obsidian tokens, XSS safety, parity, 
     // Filtered competition header counts reflect matched rows cleanly
     const beatFilteredHtml = panelApp.renderBoardHtml(
       SYNTHETIC_ZH_SNAPSHOT,
-      { ...DEFAULT_UI_FILTERS, status: 'beat' },
+      { ...DEFAULT_UI_FILTERS, status: 'beat_sota' },
       nowMs
     )
     assert.match(beatFilteredHtml, /1 项/)
@@ -586,5 +598,149 @@ describe('HTML panel CSP compliance, Matte Obsidian tokens, XSS safety, parity, 
       error: 'z'.repeat(panelApp.MAX_CACHED_SNAPSHOT_CHARS + 1024)
     }
     assert.equal(panelApp.saveCachedSnapshot(hugeSnap, fakeStorage), false)
+  })
+
+  test('migrates legacy localStorage prefs (pure_rsi & beat) and renders orthogonal filter drawer + competition optgroups', () => {
+    const nowMs = Date.parse('2026-12-16T12:00:00Z')
+    const bag = new Map<string, string>()
+    const fakeStorage = {
+      getItem: (k: string) => bag.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        bag.set(k, v)
+      }
+    }
+
+    bag.set(
+      panelApp.PREFS_STORAGE_KEY,
+      JSON.stringify({
+        competition: 'all',
+        account: 'alice-main',
+        status: 'pure_rsi',
+        viewMode: 'grouped'
+      })
+    )
+    const migrated = panelApp.loadPrefs(fakeStorage)
+    assert.equal(migrated.status, 'all')
+    assert.equal(migrated.source, 'pure_rsi_container')
+    assert.equal(migrated.lifecycle, 'all')
+    assert.equal(migrated.account, 'alice-main')
+
+    const filterHtml = panelApp.renderBoardHtml(
+      SYNTHETIC_V040_SNAPSHOT,
+      { ...DEFAULT_UI_FILTERS, filtersOpen: true },
+      nowMs
+    )
+    // Status pills (disambiguated: no 纯 RSI in status row) & new source + lifecycle rows
+    assert.match(filterHtml, /data-morph-key="status-pills"/)
+    assert.match(filterHtml, /data-status="beat_sota"/)
+    assert.equal(filterHtml.includes('data-status="pure_rsi"'), false)
+    assert.match(filterHtml, /data-morph-key="source-pills"/)
+    assert.match(filterHtml, /自主容器/)
+    assert.match(filterHtml, /手动提交/)
+    assert.match(filterHtml, /本地实验/)
+    assert.match(filterHtml, /data-morph-key="lifecycle-pills"/)
+    assert.match(filterHtml, /赛题阶段/)
+    // Competition select optgroups
+    assert.match(filterHtml, /<optgroup label="进行中 \(1\)">/)
+    assert.match(filterHtml, /<optgroup label="已结束 \(2\)">/)
+    assert.match(filterHtml, /· 4d/)
+    assert.match(filterHtml, /· 已结/)
+    // Window scope transparency note & empty-state global count hint
+    assert.match(filterHtml, /展示近 6 \/ 共 357 条/)
+
+    const emptyPendingHtml = panelApp.renderBoardHtml(
+      SYNTHETIC_V040_SNAPSHOT,
+      { ...DEFAULT_UI_FILTERS, status: 'pending' },
+      nowMs
+    )
+    assert.match(emptyPendingHtml, /当前近 6 条窗口内无命中（全量共 2 条）/)
+    const keys = collectMorphKeys(filterHtml)
+    assert.equal(new Set(keys).size, keys.length)
+  })
+
+  test('layers active vs collapsed expired competitions, auto-expands on search/select/lifecycle, and enforces strict Pub vs Priv LB separation (Enveda counterexample)', () => {
+    const nowMs = Date.parse('2026-12-16T12:00:00Z')
+    const snap = SYNTHETIC_V040_SNAPSHOT
+
+    // 1. Default grouped view: active competition visible with 4d badge; expired section collapsed by default
+    const defaultHtml = panelApp.renderBoardHtml(snap, { ...DEFAULT_UI_FILTERS }, nowMs)
+    assert.match(defaultHtml, /Active Spectral 2026/)
+    assert.match(defaultHtml, /rsi-comp-deadline[^>]*>4d</)
+    assert.match(defaultHtml, /已结束赛题 \(2\) ▸/)
+    assert.equal(defaultHtml.includes('data-morph-key="expired-list"'), false)
+    assert.equal(/\sstyle="/i.test(defaultHtml), false)
+
+    // 2. Auto-expand expired section when searching a closed competition or setting lifecycle='expired'
+    const searchClosedHtml = panelApp.renderBoardHtml(
+      snap,
+      {
+        ...DEFAULT_UI_FILTERS,
+        search: 'Enveda',
+        openDetails: { 'sub:enveda-dual-lb': true }
+      },
+      nowMs
+    )
+    assert.match(searchClosedHtml, /已结束赛题 \(1\) ▾/)
+    assert.match(searchClosedHtml, /data-morph-key="expired-list"/)
+    assert.match(searchClosedHtml, /rsi-comp-expired-tag">已结</)
+
+    // 3. Strict Pub vs Priv LB separation on Enveda counterexample (public=0.544, private=0.400, open_sota=0.532, delta=+0.012)
+    // Competition header: shows Priv 0.400 + Pub 0.544, NEVER Public Δ OS (+0.012) next to Priv in comp header
+    assert.match(searchClosedHtml, /<span class="rsi-lb-prefix">Priv<\/span>0\.400/)
+    assert.match(searchClosedHtml, /rsi-comp-pub-sub[^>]*>Pub 0\.544</)
+    assert.equal(searchClosedHtml.includes('rsi-comp-delta'), false)
+
+    // Experiment table column header switches to CV | Pub/Priv | Δ Pub
+    assert.match(searchClosedHtml, /<span>Pub\/Priv<\/span>/)
+    assert.match(searchClosedHtml, /<span>Δ Pub<\/span>/)
+
+    // Collapsed Enveda row: primary LB is Public 0.544 (aligned with Δ Pub +0.012), sub-line is Priv 0.400
+    assert.match(
+      searchClosedHtml,
+      /<span class="rsi-m-lb has-priv-sub"><span class="rsi-m-pub">0\.544<\/span><span class="rsi-m-priv">Priv 0\.400<\/span><\/span>/
+    )
+    assert.match(searchClosedHtml, /<span class="rsi-m-delta is-beat">\+0\.012<\/span>/)
+
+    // Private-only row (public=null, private=0.415, stale delta=0.012): shows Priv 0.415 and Δ Pub strictly '—'
+    const privOnlyBlockMatch = searchClosedHtml.match(
+      /data-morph-key="exp:sub:enveda-priv-only"[\s\S]*?<\/article>/
+    )
+    assert.ok(privOnlyBlockMatch, 'Expected Enveda private-only row to render')
+    const privOnlyHtml = privOnlyBlockMatch![0]
+    assert.match(privOnlyHtml, /<span class="rsi-m-lb is-priv-only"><span class="rsi-lb-prefix">Priv<\/span>0\.415<\/span>/)
+    assert.match(privOnlyHtml, /<span class="rsi-m-delta">—<\/span>/)
+    assert.equal(privOnlyHtml.includes('+0.012'), false)
+
+    // Detail drawer lineage grid shows BOTH Public LB (#8/612) and Private LB (#42/612)
+    assert.match(searchClosedHtml, /<span class="rsi-lineage-k">Public LB<\/span>\s*<span class="rsi-lineage-v mono"[^>]*>0\.544 \(#8\/612\)<\/span>/)
+    assert.match(searchClosedHtml, /<span class="rsi-lineage-k">Private LB<\/span>\s*<span class="rsi-lineage-v mono"[^>]*>0\.400 \(#42\/612\)<\/span>/)
+
+    // Account bests pill shows Priv score + rank AND preserves Pub score
+    assert.match(searchClosedHtml, /Priv 0\.400 #42/)
+    assert.match(searchClosedHtml, /rsi-acct-best-pub[^>]*>Pub 0\.544</)
+
+    // 4. Direct selection of expired competition auto-expands expired section
+    const directClosedHtml = panelApp.renderBoardHtml(
+      snap,
+      { ...DEFAULT_UI_FILTERS, competition: 'demo-enveda-closed' },
+      nowMs
+    )
+    assert.match(directClosedHtml, /已结束赛题 \(1\) ▾/)
+    assert.match(directClosedHtml, /Enveda 终版/)
+
+    // 5. Timeline view respects lifecycle filter & renders 已结 badge next to expired competition name
+    const timelineExpiredHtml = panelApp.renderBoardHtml(
+      snap,
+      { ...DEFAULT_UI_FILTERS, viewMode: 'timeline', lifecycle: 'expired' },
+      nowMs
+    )
+    assert.match(timelineExpiredHtml, /rsi-exp-expired-tag">已结</)
+    assert.equal(timelineExpiredHtml.includes('Active Pure RSI GNN Blend'), false)
+    assert.match(timelineExpiredHtml, /Enveda 终版/)
+
+    // Unique morph keys & zero inline styles
+    const keys = collectMorphKeys(searchClosedHtml)
+    assert.equal(new Set(keys).size, keys.length)
+    assert.equal(/\sstyle="/i.test(searchClosedHtml), false)
   })
 })

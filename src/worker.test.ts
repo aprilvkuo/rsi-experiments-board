@@ -8,6 +8,7 @@ import {
   buildOversizedSyntheticSnapshot,
   SYNTHETIC_API_PAYLOAD,
   SYNTHETIC_LIVE_API_PAYLOAD,
+  SYNTHETIC_V040_API_PAYLOAD,
   SYNTHETIC_ZH_API_PAYLOAD
 } from './fixtures'
 import {
@@ -483,7 +484,7 @@ describe('Worker lifecycle, RPC roundtrips, SWR fallback & filter persistence', 
       const filterRes = await worker.request('rsi.setFilters', {
         competition: 'demo-tabular-2026',
         account: 'bob-test',
-        status: 'beat',
+        status: 'beat_sota',
         search: 'gbdt'
       })
       assert.equal(filterRes.ok, true)
@@ -514,6 +515,8 @@ describe('Worker lifecycle, RPC roundtrips, SWR fallback & filter persistence', 
             competition: 'all',
             account: 'alice-main',
             status: 'running',
+            source: 'pure_rsi_container',
+            lifecycle: 'active',
             search: '',
             viewMode: 'timeline'
           },
@@ -909,5 +912,137 @@ describe('Worker lifecycle, RPC roundtrips, SWR fallback & filter persistence', 
     })
     assert.equal(manifest.contributes.statusBarItems[0].icon, 'lightbulb')
     assert.equal(STATUS_BAR_ICON, 'lightbulb')
+  })
+
+  test('normalizes v0.4.0 incremental expiry & Public/Private LB fields, stays backward-compatible with old API, and keeps payload < 200 KiB', () => {
+    const v040 = normalizeRsiPayload(SYNTHETIC_V040_API_PAYLOAD)
+    assert.equal(v040.ok, true)
+    if (!v040.ok) return
+
+    const activeComp = v040.competitions.find((c) => c.slug === 'demo-active-2026')!
+    assert.equal(activeComp.is_expired, false)
+    assert.equal(activeComp.competition_status, 'active')
+    assert.equal(activeComp.deadline, '2026-12-20T18:00:00Z')
+    assert.equal(activeComp.team_count, 820)
+    assert.equal(activeComp.awards_medals, true)
+    assert.equal(activeComp.has_private_lb, false)
+    assert.equal(activeComp.main_best_public_rank, 9)
+
+    const envedaComp = v040.competitions.find((c) => c.slug === 'demo-enveda-closed')!
+    assert.equal(envedaComp.is_expired, true)
+    assert.equal(envedaComp.has_private_lb, true)
+    assert.equal(envedaComp.main_best_private_score, 0.4)
+    assert.equal(envedaComp.main_best_private_rank, 42)
+    assert.equal(envedaComp.all_own_best_private_score, 0.415)
+    assert.equal(envedaComp.all_own_best_private_account, 'bob-test')
+    assert.equal(envedaComp.all_own_best_private_rank, 35)
+    assert.equal(envedaComp.account_bests?.[0]?.best_private_score, 0.4)
+    assert.equal(envedaComp.account_bests?.[0]?.public_rank, 8)
+    assert.equal(envedaComp.account_bests?.[0]?.private_rank, 42)
+
+    const envedaExp = v040.experiments.find((e) => e.id === 'sub:enveda-dual-lb')!
+    assert.equal(envedaExp.public_rank, 8)
+    assert.equal(envedaExp.private_rank, 42)
+
+    // Backward compatibility: old payload without any v0.4.0 fields normalizes cleanly without undefined bloat
+    const legacy = normalizeRsiPayload(SYNTHETIC_API_PAYLOAD)
+    assert.equal(legacy.ok, true)
+    if (!legacy.ok) return
+    assert.equal(legacy.competitions[0].is_expired, undefined)
+    assert.equal(legacy.competitions[0].has_private_lb, undefined)
+    assert.equal(legacy.experiments[0].private_rank, undefined)
+
+    // Oversized snapshot enriched with v0.4.0 fields stays strictly < 200 KiB
+    const oversized = buildOversizedSyntheticSnapshot(160, {
+      withLiveDocker: true,
+      withZhSummary: true
+    })
+    oversized.competitions = v040.competitions
+    oversized.experiments = oversized.experiments.map((e, i) => ({
+      ...e,
+      public_rank: i + 1,
+      private_rank: i % 3 === 0 ? i + 5 : null,
+      private_score: i % 3 === 0 ? 0.51 : null
+    }))
+    const guarded = enforceSnapshotPayloadBudget(oversized, MAX_SNAPSHOT_BYTES)
+    assert.ok(measureSnapshotBytes(guarded) <= MAX_SNAPSHOT_BYTES)
+    assert.ok(guarded.budget.bytes <= 200 * 1024)
+  })
+
+  test('migrates legacy ui-filters.json (status="pure_rsi") on worker boot without crashing and exposes normalized rsi.filters', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'rsi-legacy-filters-'))
+    const filterCachePath = join(tempDir, 'ui-filters.json')
+    const snapshotCachePath = join(tempDir, 'snapshot-v1.json')
+    const cleanupRef: { fn: (() => void) | null } = { fn: null }
+
+    try {
+      // Simulate pre-v0.4.0 persisted ui-filters.json
+      writeFileSync(
+        filterCachePath,
+        JSON.stringify({
+          competition: 'all',
+          account: 'alice-main',
+          status: 'pure_rsi',
+          search: '',
+          viewMode: 'grouped'
+        }),
+        'utf8'
+      )
+
+      const loaded = loadPersistedUiFilters(filterCachePath)
+      assert.deepEqual(loaded, {
+        competition: 'all',
+        account: 'alice-main',
+        status: 'all',
+        source: 'pure_rsi_container',
+        lifecycle: 'all',
+        search: '',
+        viewMode: 'grouped'
+      })
+
+      const host = mockHost({
+        settings: {
+          sshHost: 'gpu3_ali',
+          apiUrl: 'http://127.0.0.1:8000/api/rsi-experiments',
+          refreshIntervalSec: 0,
+          defaultOwnOnly: true,
+          webUrl: 'https://kaggle.egguo.com/',
+          sshTimeoutSec: 10,
+          limit: 150,
+          statusBarMode: 'summary'
+        }
+      })
+
+      const worker = await mountWorker(
+        {
+          default: (orca) => {
+            cleanupRef.fn = activateWithDeps(orca, {
+              runner: async () => ({
+                stdout: JSON.stringify({ ok: true, status: 200, payload: SYNTHETIC_V040_API_PAYLOAD }),
+                stderr: ''
+              }),
+              disableBackgroundPolling: true,
+              filterCachePath,
+              snapshotCachePath
+            })
+          },
+          deactivate: () => {
+            cleanupRef.fn?.()
+            cleanupRef.fn = null
+          }
+        },
+        { host }
+      )
+
+      const hydrated = await worker.request('rsi.filters')
+      assert.equal(hydrated.status, 'all')
+      assert.equal(hydrated.source, 'pure_rsi_container')
+      assert.equal(hydrated.lifecycle, 'all')
+      assert.equal(hydrated.account, 'alice-main')
+      await worker.deactivate()
+    } finally {
+      cleanupRef.fn?.()
+      rmSync(tempDir, { recursive: true, force: true })
+    }
   })
 })
